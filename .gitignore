@@ -1,0 +1,7 @@
+.DS_Store
+.RemoteTalk.app/
+RemoteTalk.app/
+dist/
+.build/
+DerivedData/
+*.xcuserstate
