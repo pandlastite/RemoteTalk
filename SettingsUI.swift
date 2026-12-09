@@ -277,22 +277,22 @@ enum RemoteButton: String, CaseIterable, Identifiable, Hashable {
 
     var position: CGPoint {
         switch self {
-        case .up: return CGPoint(x: 0.495, y: 0.098)
-        case .down: return CGPoint(x: 0.495, y: 0.268)
-        case .left: return CGPoint(x: 0.410, y: 0.183)
-        case .right: return CGPoint(x: 0.580, y: 0.183)
-        case .ok: return CGPoint(x: 0.495, y: 0.183)
-        case .back: return CGPoint(x: 0.428, y: 0.405)
-        case .assistant: return CGPoint(x: 0.568, y: 0.394)
-        case .home: return CGPoint(x: 0.428, y: 0.508)
-        case .mute: return CGPoint(x: 0.568, y: 0.508)
-        case .youtube: return CGPoint(x: 0.428, y: 0.628)
-        case .netflix: return CGPoint(x: 0.568, y: 0.628)
-        case .power: return CGPoint(x: 0.428, y: 0.710)
-        case .minus: return CGPoint(x: 0.495, y: 0.716)
-        case .cast: return CGPoint(x: 0.568, y: 0.710)
-        case .volumeUp: return CGPoint(x: 0.675, y: 0.135)
-        case .volumeDown: return CGPoint(x: 0.675, y: 0.230)
+        case .up: return CGPoint(x: 0.495, y: 0.102)
+        case .down: return CGPoint(x: 0.495, y: 0.272)
+        case .left: return CGPoint(x: 0.410, y: 0.187)
+        case .right: return CGPoint(x: 0.580, y: 0.187)
+        case .ok: return CGPoint(x: 0.495, y: 0.187)
+        case .back: return CGPoint(x: 0.425, y: 0.369)
+        case .assistant: return CGPoint(x: 0.566, y: 0.371)
+        case .home: return CGPoint(x: 0.425, y: 0.485)
+        case .mute: return CGPoint(x: 0.566, y: 0.487)
+        case .youtube: return CGPoint(x: 0.426, y: 0.601)
+        case .netflix: return CGPoint(x: 0.567, y: 0.602)
+        case .power: return CGPoint(x: 0.427, y: 0.709)
+        case .minus: return CGPoint(x: 0.497, y: 0.709)
+        case .cast: return CGPoint(x: 0.566, y: 0.710)
+        case .volumeUp: return CGPoint(x: 0.675, y: 0.245)
+        case .volumeDown: return CGPoint(x: 0.675, y: 0.355)
         }
     }
 
@@ -317,18 +317,18 @@ enum RemoteButton: String, CaseIterable, Identifiable, Hashable {
 
     var markerSize: CGFloat {
         switch self {
-        case .up, .down, .left, .right, .power, .minus, .cast: return 24
-        case .ok, .back, .home, .mute: return 28
-        case .assistant: return 30
-        case .youtube, .netflix: return 32
+        case .up, .down, .left, .right: return 24
+        case .ok, .back, .assistant, .home, .mute, .youtube, .netflix: return 34
+        case .power, .cast: return 22
+        case .minus: return 18
         case .volumeUp, .volumeDown: return 22
         }
     }
 
     var hitTargetSize: CGFloat {
         switch self {
-        case .power, .minus, .cast: return 30
-        case .volumeUp, .volumeDown: return 44
+        case .power, .minus, .cast: return 26
+        case .volumeUp, .volumeDown: return 38
         default: return 40
         }
     }
