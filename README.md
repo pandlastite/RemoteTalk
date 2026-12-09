@@ -18,7 +18,7 @@ RemoteTalk 是一个 macOS 菜单栏小工具，用于把 **Chromecast Voice Rem
 
 ## 安装
 
-1. 下载 `RemoteTalk-1.3.0.zip` 并解压。
+1. 下载 `RemoteTalk-1.3.1.zip` 并解压。
 2. 把 `RemoteTalk.app` 移动到“应用程序”。
 3. 首次打开时，如果 macOS 提示开发者无法验证，请右键点击 App，选择“打开”。
 4. 在 RemoteTalk 中分别允许：
@@ -84,7 +84,7 @@ RemoteTalk 不上传音频，也不访问网络。它只在本地读取微信输
 构建结果：
 
 - `RemoteTalk.app`
-- `dist/RemoteTalk-1.3.0.zip`
+- `dist/RemoteTalk-1.3.1.zip`
 
 ## 已知限制
 

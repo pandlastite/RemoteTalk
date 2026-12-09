@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.3.1
+
+- 修复发送修饰键（Control / Option / Command / Shift）时未写入底层设备修饰位（`NX_DEVICE*KEYMASK`）的问题，解决微信输入法将模拟按下误判为松开、导致遥控映射无法触发语音输入的问题。
+- 修复 `Option` 修饰键默认使用右 `Option`（`61`）而非左 `Option`（`58`）的问题，并在录入和发送组合键时保留左/右修饰键区分。
+- 更新微信输入法语音配置识别器（`WeTypeVoiceDetector`），读取 `keyCodes` 时同步保留左/右修饰键对应的设备掩码位。
+
 ## v1.3.0
 
 - 新增 RemoteTalk App 图标，并同步显示在设置窗口和软件包中。

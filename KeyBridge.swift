@@ -77,6 +77,7 @@ struct RemoteAction: Codable, Equatable {
 private struct ModifierBinding {
     let keyCode: Int64
     let flag: CGEventFlags
+    let deviceMask: UInt64
 }
 
 private struct HeldAction {
@@ -162,11 +163,15 @@ final class KeyBridge: NSObject {
     private let enabledKeyName = "mappingEnabled"
     private static let actionsDefaultsKey = "remoteButtonActions"
     private let injectedEventMarker: Int64 = 0x52544C4B
-    private let modifierMask: UInt64 = CGEventFlags.maskShift.rawValue
-        | CGEventFlags.maskControl.rawValue
-        | CGEventFlags.maskAlternate.rawValue
-        | CGEventFlags.maskCommand.rawValue
-        | CGEventFlags.maskSecondaryFn.rawValue
+    private let deviceModifierMaskBits: UInt64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000
+    private var modifierMask: UInt64 {
+        CGEventFlags.maskShift.rawValue
+            | CGEventFlags.maskControl.rawValue
+            | CGEventFlags.maskAlternate.rawValue
+            | CGEventFlags.maskCommand.rawValue
+            | CGEventFlags.maskSecondaryFn.rawValue
+            | deviceModifierMaskBits
+    }
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -184,6 +189,7 @@ final class KeyBridge: NSObject {
     private var heldAction: HeldAction?
     private var injectedModifiers: [ModifierBinding] = []
     private var injectedPrimaryModifier = false
+    private var injectedPrimaryDeviceMask: UInt64 = 0
     private var actions: [RemoteButton: RemoteAction]
 
     var onStateChange: (() -> Void)?
@@ -504,16 +510,36 @@ final class KeyBridge: NSObject {
         performAction(action(for: button), button: button, isRelease: true)
     }
 
+    private static func deviceModifierMask(for keyCode: Int64) -> UInt64 {
+        switch keyCode {
+        case 54: return 0x10
+        case 55: return 0x8
+        case 56: return 0x2
+        case 60: return 0x4
+        case 58: return 0x20
+        case 61: return 0x40
+        case 59: return 0x1
+        case 62: return 0x2000
+        case 57: return CGEventFlags.maskAlphaShift.rawValue
+        case 63: return CGEventFlags.maskSecondaryFn.rawValue
+        default: return 0
+        }
+    }
+
     private func beginAction(_ hotkey: Hotkey, button: RemoteButton?) {
         guard heldAction == nil else { return }
         var flags = CGEventSource.flagsState(.combinedSessionState)
         injectedModifiers.removeAll()
         injectedPrimaryModifier = false
+        injectedPrimaryDeviceMask = 0
 
         let primaryBit = primaryModifierBit(for: hotkey)
         for binding in modifierBindings(hotkey.flags) where binding.flag != primaryBit {
             if !flags.contains(binding.flag) {
                 flags.insert(binding.flag)
+                if binding.deviceMask != 0 {
+                    flags.insert(CGEventFlags(rawValue: binding.deviceMask))
+                }
                 post(.flagsChanged, keyCode: binding.keyCode, flags: flags)
                 injectedModifiers.append(binding)
             }
@@ -521,12 +547,20 @@ final class KeyBridge: NSObject {
 
         if let primaryBit {
             if !flags.contains(primaryBit) {
+                let deviceMask = Self.deviceModifierMask(for: hotkey.keyCode)
                 flags.insert(primaryBit)
+                if deviceMask != 0 {
+                    flags.insert(CGEventFlags(rawValue: deviceMask))
+                }
                 post(.flagsChanged, keyCode: hotkey.keyCode, flags: flags)
                 injectedPrimaryModifier = true
+                injectedPrimaryDeviceMask = deviceMask
             }
         } else {
             flags.insert(CGEventFlags(rawValue: hotkey.flags))
+            for binding in modifierBindings(hotkey.flags) where binding.deviceMask != 0 {
+                flags.insert(CGEventFlags(rawValue: binding.deviceMask))
+            }
             post(.keyDown, keyCode: hotkey.keyCode, flags: flags)
         }
         heldAction = HeldAction(button: button ?? .ok, hotkey: hotkey)
@@ -537,10 +571,19 @@ final class KeyBridge: NSObject {
         let hotkey = heldAction.hotkey
         var flags = CGEventSource.flagsState(.combinedSessionState)
         flags.insert(CGEventFlags(rawValue: hotkey.flags))
+        for binding in injectedModifiers {
+            flags.insert(binding.flag)
+            if binding.deviceMask != 0 {
+                flags.insert(CGEventFlags(rawValue: binding.deviceMask))
+            }
+        }
 
-        if primaryModifierBit(for: hotkey) != nil {
-            if injectedPrimaryModifier, let primaryBit = primaryModifierBit(for: hotkey) {
+        if let primaryBit = primaryModifierBit(for: hotkey) {
+            if injectedPrimaryModifier {
                 flags.remove(primaryBit)
+                if injectedPrimaryDeviceMask != 0 {
+                    flags.remove(CGEventFlags(rawValue: injectedPrimaryDeviceMask))
+                }
                 post(.flagsChanged, keyCode: hotkey.keyCode, flags: flags)
             }
         } else {
@@ -549,12 +592,16 @@ final class KeyBridge: NSObject {
 
         for binding in injectedModifiers.reversed() {
             flags.remove(binding.flag)
+            if binding.deviceMask != 0 {
+                flags.remove(CGEventFlags(rawValue: binding.deviceMask))
+            }
             post(.flagsChanged, keyCode: binding.keyCode, flags: flags)
         }
 
         self.heldAction = nil
         injectedModifiers.removeAll()
         injectedPrimaryModifier = false
+        injectedPrimaryDeviceMask = 0
     }
 
     private func resetHeldAction() {
@@ -569,8 +616,9 @@ final class KeyBridge: NSObject {
 
     private func primaryModifierBit(for hotkey: Hotkey) -> CGEventFlags? {
         if hotkey.isFn { return .maskSecondaryFn }
-        for binding in modifierBindings(hotkey.flags) where binding.keyCode == hotkey.keyCode {
-            return binding.flag
+        if let flag = Self.modifierFlag(for: hotkey.keyCode),
+           CGEventFlags(rawValue: hotkey.flags).contains(flag) {
+            return flag
         }
         return nil
     }
@@ -579,17 +627,21 @@ final class KeyBridge: NSObject {
         let flags = CGEventFlags(rawValue: rawFlags)
         var bindings: [ModifierBinding] = []
         if flags.contains(.maskSecondaryFn) {
-            bindings.append(ModifierBinding(keyCode: 63, flag: .maskSecondaryFn))
+            bindings.append(ModifierBinding(keyCode: 63, flag: .maskSecondaryFn, deviceMask: 0))
         }
-        if flags.contains(.maskControl) { bindings.append(ModifierBinding(keyCode: 59, flag: .maskControl)) }
-        if flags.contains(.maskAlternate) {
-            bindings.append(ModifierBinding(keyCode: 61, flag: .maskAlternate))
-        }
-        if flags.contains(.maskCommand) {
-            bindings.append(ModifierBinding(keyCode: 55, flag: .maskCommand))
-        }
-        if flags.contains(.maskShift) {
-            bindings.append(ModifierBinding(keyCode: 56, flag: .maskShift))
+        let pairs: [(flag: CGEventFlags, leftKey: Int64, leftMask: UInt64, rightKey: Int64, rightMask: UInt64)] = [
+            (.maskControl, 59, 0x1, 62, 0x2000),
+            (.maskAlternate, 58, 0x20, 61, 0x40),
+            (.maskCommand, 55, 0x8, 54, 0x10),
+            (.maskShift, 56, 0x2, 60, 0x4),
+        ]
+        for pair in pairs where flags.contains(pair.flag) {
+            let useRight = (rawFlags & pair.rightMask) != 0 && (rawFlags & pair.leftMask) == 0
+            bindings.append(ModifierBinding(
+                keyCode: useRight ? pair.rightKey : pair.leftKey,
+                flag: pair.flag,
+                deviceMask: useRight ? pair.rightMask : pair.leftMask
+            ))
         }
         return bindings
     }

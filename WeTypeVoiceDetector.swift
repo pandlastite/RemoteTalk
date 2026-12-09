@@ -171,11 +171,15 @@ final class WeTypeVoiceDetector {
 
         for keyCode in keyCodes {
             switch keyCode {
-            case 54, 55: flags |= CGEventFlags.maskCommand.rawValue
-            case 56, 60: flags |= CGEventFlags.maskShift.rawValue
+            case 54: flags |= CGEventFlags.maskCommand.rawValue | 0x10
+            case 55: flags |= CGEventFlags.maskCommand.rawValue | 0x8
+            case 56: flags |= CGEventFlags.maskShift.rawValue | 0x2
+            case 60: flags |= CGEventFlags.maskShift.rawValue | 0x4
             case 57: flags |= CGEventFlags.maskAlphaShift.rawValue
-            case 58, 61: flags |= CGEventFlags.maskAlternate.rawValue
-            case 59, 62: flags |= CGEventFlags.maskControl.rawValue
+            case 58: flags |= CGEventFlags.maskAlternate.rawValue | 0x20
+            case 61: flags |= CGEventFlags.maskAlternate.rawValue | 0x40
+            case 59: flags |= CGEventFlags.maskControl.rawValue | 0x1
+            case 62: flags |= CGEventFlags.maskControl.rawValue | 0x2000
             case 63: flags |= CGEventFlags.maskSecondaryFn.rawValue
             default:
                 guard primaryKeyCode == nil else { return nil }
