@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         settingsModel.requestAccessibility = { [weak self] in self?.requestAccessibility() }
         settingsModel.requestInputMonitoring = { [weak self] in self?.requestInputMonitoring() }
+        settingsModel.pasteRelay.onWillShowPanel = { [weak self] in
+            self?.settingsWindow?.window?.orderOut(nil)
+        }
         bridge.onStateChange = { [weak self] in self?.refreshAll() }
         bridge.onCapture = { [weak self] hotkey in
             guard let self else { return }
@@ -41,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.checkPermissions()
         }
         checkPermissions()
+        settingsModel.startRemoteMicIfNeeded()
 
         if !UserDefaults.standard.bool(forKey: "hasShownSettings") {
             showSettings()
@@ -58,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
         captureTimer?.invalidate()
+        settingsModel.stopRemoteMic()
         bridge.onStateChange = nil
         bridge.stop()
     }
@@ -153,6 +158,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                    action: nil,
                                    keyEquivalent: "")
         mapping.isEnabled = false
+        let micItem = menu.addItem(withTitle: "麦克风 · \(settingsModel.atvvState.title)",
+                                   action: nil,
+                                   keyEquivalent: "")
+        micItem.isEnabled = false
         menu.addItem(.separator())
 
         addItem("辅助功能：\(AXIsProcessTrusted() ? "已授权" : "未授权")",

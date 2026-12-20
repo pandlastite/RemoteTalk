@@ -14,6 +14,17 @@ cp "$ROOT/Resources/RemoteControl.jpeg" "$BUNDLE/Contents/Resources/RemoteContro
 cp "$ROOT/Resources/AppIcon.icns" "$BUNDLE/Contents/Resources/AppIcon.icns"
 chmod 644 "$BUNDLE/Contents/Resources/RemoteControl.jpeg" "$BUNDLE/Contents/Resources/AppIcon.icns"
 
+# Build the bundled RemoteTalkMic CoreAudio HAL virtual microphone driver
+if [[ -f "$ROOT/Driver/build_driver.sh" ]]; then
+    DRIVER_OUT="$BUILD_DIR/driver"
+    "$ROOT/Driver/build_driver.sh" "$DRIVER_OUT"
+    mkdir -p "$BUNDLE/Contents/Resources/Driver"
+    cp -R "$DRIVER_OUT/RemoteTalkMic.driver" "$BUNDLE/Contents/Resources/Driver/RemoteTalkMic.driver"
+    cp "$ROOT/Driver/install_driver.sh" "$BUNDLE/Contents/Resources/Driver/install_driver.sh"
+    cp "$ROOT/Driver/uninstall_driver.sh" "$BUNDLE/Contents/Resources/Driver/uninstall_driver.sh"
+    chmod 755 "$BUNDLE/Contents/Resources/Driver/install_driver.sh" "$BUNDLE/Contents/Resources/Driver/uninstall_driver.sh"
+fi
+
 swiftc -O \
     -target arm64-apple-macos13.0 \
     -framework Cocoa \
@@ -21,8 +32,14 @@ swiftc -O \
     -framework ApplicationServices \
     -framework IOKit \
     -framework SwiftUI \
+    -framework CoreBluetooth \
+    -framework CoreAudio \
+    -framework AudioToolbox \
     "$ROOT/KeyBridge.swift" \
     "$ROOT/WeTypeVoiceDetector.swift" \
+    "$ROOT/ATVVRemoteClient.swift" \
+    "$ROOT/VirtualAudioRouter.swift" \
+    "$ROOT/RemotePasteRelay.swift" \
     "$ROOT/SettingsUI.swift" \
     "$ROOT/main.swift" \
     -o "$BINARY"

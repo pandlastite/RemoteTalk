@@ -15,9 +15,32 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var bridgeRunning = false
     @Published var statusMessage = ""
 
+    // ATVV Remote Microphone state
+    @Published var remoteMicEnabled: Bool
+    @Published var autoSwitchDefaultInput: Bool
+    @Published var remoteMicGain: Double
+    @Published private(set) var atvvState: ATVVConnectionState = .disabled
+    @Published private(set) var audioLevel: Float = 0
+    @Published private(set) var loopbackDevices: [AudioDeviceDescriptor] = []
+    @Published var selectedAudioDeviceUID: String?
+    @Published private(set) var driverInstalled = false
+    @Published private(set) var isManualMicOpen = false
+    @Published var remotePasteRelayEnabled: Bool
+    @Published var remotePasteRelayAutoPaste: Bool
+
     let bridge: KeyBridge
+    let atvvClient = ATVVRemoteClient()
+    let audioRouter = VirtualAudioRouter()
+    let pasteRelay = RemotePasteRelay()
     private let voiceDetector: WeTypeVoiceDetector
+    private var delayedStopWorkItem: DispatchWorkItem?
+    private var delayedPressWorkItem: DispatchWorkItem?
+    private var voiceSessionGeneration: UInt64 = 0
     private static let remoteButtonDefaultsKey = "selectedRemoteButton"
+    private static let remoteMicEnabledKey = "remoteMicEnabled"
+    private static let autoSwitchInputKey = "remoteMicAutoSwitchInput"
+    private static let remoteMicGainKey = "remoteMicGain"
+    private static let targetDeviceUIDKey = "remoteMicTargetUID"
     var requestAccessibility: () -> Void = {}
     var requestInputMonitoring: () -> Void = {}
 
@@ -26,9 +49,318 @@ final class SettingsModel: ObservableObject {
         voiceDetector = WeTypeVoiceDetector()
         voiceConfiguration = voiceDetector.detect()
         enabled = bridge.mappingEnabled
+        remoteMicEnabled = UserDefaults.standard.object(forKey: Self.remoteMicEnabledKey) as? Bool ?? true
+        autoSwitchDefaultInput = UserDefaults.standard.object(forKey: Self.autoSwitchInputKey) as? Bool ?? true
+        let storedGain = UserDefaults.standard.double(forKey: Self.remoteMicGainKey)
+        remoteMicGain = storedGain > 0 ? min(4.0, max(1.0, storedGain)) : 2.0
+        selectedAudioDeviceUID = UserDefaults.standard.string(forKey: Self.targetDeviceUIDKey)
         selectedRemoteButton = RemoteButton(
             rawValue: UserDefaults.standard.string(forKey: Self.remoteButtonDefaultsKey) ?? ""
         ) ?? .back
+
+        remotePasteRelayEnabled = pasteRelay.isEnabled
+        remotePasteRelayAutoPaste = pasteRelay.autoPasteEnabled
+        audioRouter.autoSwitchDefaultInput = autoSwitchDefaultInput
+        audioRouter.selectDevice(uid: selectedAudioDeviceUID)
+        refreshAudioDevices()
+        configurePasteRelay()
+        configureATVVClient()
+    }
+
+    private func configurePasteRelay() {
+        pasteRelay.onStatusMessage = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.statusMessage = msg
+            }
+        }
+        pasteRelay.onPerformPaste = { [weak self] in
+            self?.bridge.sendPasteCommand()
+        }
+        bridge.onHoldActionBegin = { [weak self] button, hotkey, startHotkey in
+            guard let self else { return false }
+            let isVoiceTrigger = (button == .assistant)
+                || (self.voiceConfiguration.shortcut != nil && self.voiceConfiguration.shortcut == hotkey)
+            guard isVoiceTrigger, self.pasteRelay.shouldActivateForCurrentApp() else {
+                return false
+            }
+            DispatchQueue.main.async {
+                self.pasteRelay.beginSession()
+                self.bridge.scheduleDelayedHoldStart(startHotkey, delay: 0.08)
+            }
+            return true
+        }
+        bridge.onHoldActionEnd = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.pasteRelay.buttonReleased()
+            }
+        }
+    }
+
+    func setRemotePasteRelayEnabled(_ value: Bool) {
+        remotePasteRelayEnabled = value
+        pasteRelay.isEnabled = value
+        if !value {
+            pasteRelay.cancelAndRestoreFocus()
+        }
+    }
+
+    func setRemotePasteRelayAutoPaste(_ value: Bool) {
+        remotePasteRelayAutoPaste = value
+        pasteRelay.autoPasteEnabled = value
+    }
+
+    private func configureATVVClient() {
+        atvvClient.gain = Float(remoteMicGain)
+        atvvClient.enabled = remoteMicEnabled
+        atvvClient.onStateChange = { [weak self] newState in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.atvvState = newState
+                if !newState.isStreaming {
+                    self.isManualMicOpen = false
+                }
+                self.bridge.onStateChange?()
+            }
+        }
+        atvvClient.onAudioLevel = { [weak self] level in
+            DispatchQueue.main.async {
+                self?.audioLevel = level
+            }
+        }
+        atvvClient.onPCMFrames = { [weak self] samples, sampleRate in
+            self?.audioRouter.pushMonoPCM(samples, inputSampleRate: sampleRate)
+        }
+        atvvClient.onStreamStarted = { [weak self] _ in
+            guard let self else { return }
+            self.delayedStopWorkItem?.cancel()
+            self.delayedStopWorkItem = nil
+            if !self.audioRouter.startStream() {
+                DispatchQueue.main.async {
+                    self.statusMessage = "未检测到已加载的 RemoteTalk Mic 驱动，请先点击“安装 / 重新安装驱动”。"
+                }
+            }
+        }
+        atvvClient.onStreamStopped = { [weak self] in
+            guard let self else { return }
+            self.delayedStopWorkItem?.cancel()
+            let gen = self.voiceSessionGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.voiceSessionGeneration == gen, !self.atvvClient.state.isStreaming else { return }
+                self.audioRouter.stopStream()
+            }
+            self.delayedStopWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        atvvClient.onVoiceButtonPressed = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.voiceSessionGeneration &+= 1
+                let gen = self.voiceSessionGeneration
+                self.delayedStopWorkItem?.cancel()
+                self.delayedStopWorkItem = nil
+                self.delayedPressWorkItem?.cancel()
+
+                // Switch default input to the virtual mic BEFORE triggering the input method hotkey
+                if self.remoteMicEnabled {
+                    _ = self.audioRouter.startStream()
+                    let pressWork = DispatchWorkItem { [weak self] in
+                        guard let self, self.voiceSessionGeneration == gen else { return }
+                        self.bridge.triggerRemoteButtonDown(.assistant)
+                    }
+                    self.delayedPressWorkItem = pressWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: pressWork)
+                } else {
+                    self.bridge.triggerRemoteButtonDown(.assistant)
+                }
+            }
+        }
+        atvvClient.onVoiceButtonReleased = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.delayedPressWorkItem?.cancel()
+                self.delayedPressWorkItem = nil
+                self.bridge.triggerRemoteButtonUp(.assistant)
+            }
+        }
+    }
+
+    func startRemoteMicIfNeeded() {
+        refreshAudioDevices()
+        if remoteMicEnabled {
+            atvvClient.startIfNeeded()
+        }
+    }
+
+    func stopRemoteMic() {
+        delayedPressWorkItem?.cancel()
+        delayedPressWorkItem = nil
+        delayedStopWorkItem?.cancel()
+        delayedStopWorkItem = nil
+        atvvClient.stop()
+        audioRouter.stopStream()
+    }
+
+    func setRemoteMicEnabled(_ value: Bool) {
+        remoteMicEnabled = value
+        UserDefaults.standard.set(value, forKey: Self.remoteMicEnabledKey)
+        atvvClient.enabled = value
+        if !value {
+            audioRouter.stopStream()
+            isManualMicOpen = false
+            audioLevel = 0
+        }
+        statusMessage = value ? "已启用 ATVV 遥控器麦克风。" : "已关闭 ATVV 遥控器麦克风（仅使用按键映射）。"
+    }
+
+    func setAutoSwitchDefaultInput(_ value: Bool) {
+        autoSwitchDefaultInput = value
+        UserDefaults.standard.set(value, forKey: Self.autoSwitchInputKey)
+        audioRouter.autoSwitchDefaultInput = value
+    }
+
+    func setRemoteMicGain(_ value: Double) {
+        let clamped = min(4.0, max(1.0, value))
+        remoteMicGain = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.remoteMicGainKey)
+        atvvClient.gain = Float(clamped)
+    }
+
+    func setSelectedAudioDeviceUID(_ uid: String?) {
+        selectedAudioDeviceUID = uid
+        if let uid {
+            UserDefaults.standard.set(uid, forKey: Self.targetDeviceUIDKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.targetDeviceUIDKey)
+        }
+        audioRouter.selectDevice(uid: uid)
+    }
+
+    func refreshAudioDevices() {
+        driverInstalled = audioRouter.isDriverInstalledOnDisk
+        loopbackDevices = audioRouter.availableLoopbackDevices
+        if let current = selectedAudioDeviceUID,
+           !loopbackDevices.contains(where: { $0.uid == current }) {
+            selectedAudioDeviceUID = audioRouter.activeDevice?.uid
+        } else if selectedAudioDeviceUID == nil {
+            selectedAudioDeviceUID = audioRouter.activeDevice?.uid
+        }
+    }
+
+    func reconnectATVV() {
+        refreshAudioDevices()
+        atvvClient.reconnect()
+        statusMessage = "正在重新搜索遥控器 ATVV 蓝牙语音服务…"
+    }
+
+    func toggleManualMicTest() {
+        guard isRemoteTalkMicReady else {
+            statusMessage = "请先安装并加载 RemoteTalk Mic 驱动。"
+            return
+        }
+        guard atvvState.isReady else {
+            statusMessage = "ATVV 语音服务尚未就绪，请先确认遥控器已连接并允许蓝牙权限。"
+            return
+        }
+        if isManualMicOpen || atvvState.isStreaming {
+            atvvClient.closeMic()
+            isManualMicOpen = false
+            statusMessage = "已关闭遥控器麦克风测试。"
+        } else {
+            isManualMicOpen = true
+            _ = audioRouter.startStream()
+            atvvClient.openMic()
+            statusMessage = "已打开遥控器麦克风，请对着遥控器说话测试电平…"
+        }
+    }
+
+    var remoteMicDriverStatusText: String {
+        if let active = audioRouter.activeDevice {
+            return "RemoteTalk Mic 已就绪（\(Int(active.sampleRate)) Hz · USB 伪装模式）"
+        }
+        if driverInstalled {
+            return "已安装驱动文件，但 CoreAudio 尚未加载（请点击“重新安装驱动”，更新到最新版后自动重启音频服务）"
+        }
+        return "尚未安装 RemoteTalk Mic 驱动；安装后才可使用遥控器内置麦克风（不依赖向日葵等第三方虚拟声卡）"
+    }
+
+    var isRemoteTalkMicReady: Bool {
+        audioRouter.activeDevice != nil
+    }
+
+    var canInstallBundledDriver: Bool {
+        bundledDriverInstallScriptURL != nil && bundledDriverBundleURL != nil
+    }
+
+    private var bundledDriverBundleURL: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("Driver/RemoteTalkMic.driver")
+            .takeIfExists()
+    }
+
+    private var bundledDriverInstallScriptURL: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("Driver/install_driver.sh")
+            .takeIfExists()
+    }
+
+    private var bundledDriverUninstallScriptURL: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("Driver/uninstall_driver.sh")
+            .takeIfExists()
+    }
+
+    func installBundledDriver() {
+        guard let script = bundledDriverInstallScriptURL,
+              let driver = bundledDriverBundleURL else {
+            statusMessage = "未找到内置驱动文件，请先运行 ./build.sh 重新构建。"
+            return
+        }
+        runPrivilegedShell(command: "\"\(script.path)\" \"\(driver.path)\"") { [weak self] ok, detail in
+            guard let self else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                self.refreshAudioDevices()
+                if ok {
+                    self.selectedAudioDeviceUID = self.audioRouter.activeDevice?.uid
+                    self.statusMessage = self.audioRouter.activeDevice?.isRemoteTalkMic == true
+                        ? "RemoteTalk Mic 驱动已安装并加载成功。"
+                        : "驱动已复制并重启 coreaudiod。若系统未显示 RemoteTalk Mic，可能是 macOS 拦截了 ad-hoc 签名 HAL 插件。"
+                } else {
+                    self.statusMessage = "安装取消或失败：\(detail)"
+                }
+            }
+        }
+    }
+
+    func uninstallBundledDriver() {
+        guard let script = bundledDriverUninstallScriptURL else {
+            statusMessage = "未找到内置卸载脚本。"
+            return
+        }
+        audioRouter.stopStream()
+        runPrivilegedShell(command: "\"\(script.path)\"") { [weak self] ok, detail in
+            guard let self else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self.refreshAudioDevices()
+                self.statusMessage = ok ? "已卸载 RemoteTalk Mic 驱动。" : "卸载取消或失败：\(detail)"
+            }
+        }
+    }
+
+    private func runPrivilegedShell(command: String, completion: @escaping (Bool, String) -> Void) {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"\(escaped)\" with administrator privileges"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var errorInfo: NSDictionary?
+            let script = NSAppleScript(source: source)
+            _ = script?.executeAndReturnError(&errorInfo)
+            DispatchQueue.main.async {
+                if let errorInfo {
+                    let msg = (errorInfo[NSAppleScript.errorMessage] as? String) ?? "未知错误"
+                    completion(false, msg)
+                } else {
+                    completion(true, "")
+                }
+            }
+        }
     }
 
     var canRecordHotkey: Bool {
@@ -301,13 +633,13 @@ enum RemoteButton: String, CaseIterable, Identifiable, Hashable {
     }
 
     var supportsHIDPreset: Bool {
-        self != .assistant && self != .minus
+        self != .minus
     }
 
     var compatibilityNote: String? {
         switch self {
         case .assistant:
-            return "macOS 通常通过独立蓝牙语音协议接收此键，公开 HID 预设不包含它。建议先把“按住说话”配置到返回、Home 或 OK 键。"
+            return "通过 BLE ATVV 语音协议（AB5E0001）接收。启用“遥控器麦克风”后，按住此键将自动采集遥控器内置麦克风音频，并同时触发此处配置的动作。"
         case .minus:
             return "公开 G9N9N HID 预设未包含独立的“−”键事件；如系统能发送它，RemoteTalk 会保留其原生行为。"
         default:
@@ -651,6 +983,135 @@ struct SettingsView: View {
                     .padding(.top, 4)
                 }
 
+                GroupBox("遥控器麦克风（ATVV 蓝牙语音）") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("启用遥控器内置麦克风（ATVV over BLE）", isOn: Binding(
+                            get: { model.remoteMicEnabled },
+                            set: { model.setRemoteMicEnabled($0) }
+                        ))
+                        .toggleStyle(.switch)
+
+                        LabeledContent("ATVV 连接状态") {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(model.atvvState.isStreaming ? Color.red : (model.atvvState.isReady ? Color.green : Color.orange))
+                                    .frame(width: 8, height: 8)
+                                Text(model.atvvState.title)
+                                    .font(.body.weight(.semibold))
+                            }
+                        }
+
+                        if model.remoteMicEnabled {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("实时电平")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(String(format: "增益 %.1f×", model.remoteMicGain))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.18))
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(model.atvvState.isStreaming ? Color.green : Color.blue.opacity(0.45))
+                                            .frame(width: geo.size.width * CGFloat(max(0, min(1, model.audioLevel))))
+                                            .animation(.linear(duration: 0.08), value: model.audioLevel)
+                                    }
+                                }
+                                .frame(height: 8)
+
+                                Slider(value: Binding(
+                                    get: { model.remoteMicGain },
+                                    set: { model.setRemoteMicGain($0) }
+                                ), in: 1.0...4.0, step: 0.1)
+                            }
+                        }
+
+                        Divider()
+
+                        LabeledContent("虚拟麦克风驱动") {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(model.isRemoteTalkMicReady ? Color.green : Color.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(model.isRemoteTalkMicReady ? "RemoteTalk Mic 已就绪" : (model.driverInstalled ? "已安装 · 未加载" : "未安装"))
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(model.isRemoteTalkMicReady ? Color.primary : Color.orange)
+                            }
+                        }
+
+                        Text(model.remoteMicDriverStatusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Toggle("收音时自动切换系统默认输入为 RemoteTalk Mic（松开恢复）", isOn: Binding(
+                            get: { model.autoSwitchDefaultInput },
+                            set: { model.setAutoSwitchDefaultInput($0) }
+                        ))
+                        .font(.caption)
+
+                        HStack(spacing: 8) {
+                            Button(model.isManualMicOpen || model.atvvState.isStreaming ? "停止测试收音" : "开麦测试") {
+                                model.toggleManualMicTest()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!model.remoteMicEnabled || !model.atvvState.isReady || !model.isRemoteTalkMicReady)
+
+                            Button("重连 ATVV") {
+                                model.reconnectATVV()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!model.remoteMicEnabled)
+
+                            Button("刷新设备") {
+                                model.refreshAudioDevices()
+                            }
+                            .buttonStyle(.bordered)
+
+                            Spacer()
+
+                            if model.driverInstalled && !model.isRemoteTalkMicReady {
+                                Button("重新安装驱动") {
+                                    model.installBundledDriver()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!model.canInstallBundledDriver)
+                            }
+
+                            if model.driverInstalled {
+                                Button("卸载驱动") {
+                                    model.uninstallBundledDriver()
+                                }
+                                .buttonStyle(.bordered)
+                            } else {
+                                Button("安装 RemoteTalk Mic 驱动") {
+                                    model.installBundledDriver()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!model.canInstallBundledDriver)
+                            }
+                        }
+
+                        if let err = model.atvvClient.lastError, !err.isEmpty {
+                            Text("提示：\(err)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
+
+                        Text("采用纯 C AudioServerPlugIn（伪装 USB 传输类型以兼容微信/豆包输入法，零 GPL 依赖），经由 IMA-ADPCM 实时解码推送至虚拟麦克风。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 4)
+                }
+
                 GroupBox("微信语音输入") {
                     VStack(alignment: .leading, spacing: 12) {
                         LabeledContent("已识别的语音输入快捷键") {
@@ -671,7 +1132,24 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.bordered)
                         }
-                        Text("方案 A：直接使用系统麦克风，不使用虚拟麦克风；遥控器只触发快捷键。")
+                        Divider()
+                        Toggle("远程桌面语音中转浮窗（推荐）", isOn: Binding(
+                            get: { model.remotePasteRelayEnabled },
+                            set: { model.setRemotePasteRelayEnabled($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        Text("当 Microsoft Remote Desktop / 向日葵 / ToDesk 在前台时，按住语音键会自动弹出极简原生输入框接住微信输入法文字，松开后自动写入 Mac 剪贴板（通过 RDP 剪贴板共享直接可粘贴到远程电脑）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if model.remotePasteRelayEnabled {
+                            Toggle("复制到剪贴板后自动发送 Cmd+V 粘贴到远程桌面", isOn: Binding(
+                                get: { model.remotePasteRelayAutoPaste },
+                                set: { model.setRemotePasteRelayAutoPaste($0) }
+                            ))
+                            .font(.caption)
+                        }
+                        Text("配合上方 ATVV 遥控器麦克风使用：按住语音键或映射按键时，先切到遥控器麦克风并解码蓝牙语音，同时触发微信输入法快捷键。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1008,7 +1486,13 @@ final class SettingsWindowController: NSWindowController {
         super.init(window: window)
     }
 
-    required init?(coder: NSCoder) {
+        required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private extension URL {
+    func takeIfExists() -> URL? {
+        FileManager.default.fileExists(atPath: path) ? self : nil
     }
 }

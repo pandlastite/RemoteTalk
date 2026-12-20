@@ -4,37 +4,49 @@
 
 RemoteTalk 是一个 macOS 菜单栏小工具，用于把 **Chromecast Voice Remote（G9N9N）** 的固定按键映射为键盘快捷键、媒体按键或禁用动作。
 
-当前版本直接使用 **macOS 系统麦克风**完成语音输入，**不使用 BlackHole 等虚拟麦克风**。遥控器只负责触发快捷键，不接收遥控器麦克风音频。
+当前版本新增 **ATVV over BLE（Android TV Voice）遥控器内置麦克风桥接** 与纯 C CoreAudio 虚拟麦克风驱动 **`RemoteTalk Mic`**，可以直接使用遥控器内置麦克风语音输入，不再强依赖 Mac 自带麦克风或第三方 BlackHole。
 
 ## 功能
 
-- 为方向键、返回、Home、OK、侧边音量等固定按钮设置动作。
-- 支持“按住快捷键”和“单击快捷键”。
-- 支持 Fn、Control、Option、Command、Shift 组合键录入。
+- **遥控器内置麦克风（ATVV over BLE）**：自动连接已配对的 Chromecast G9N9N 遥控器 `AB5E0001` 语音服务，实时解码 16 kHz / 8 kHz IMA-ADPCM 音频（含 DC 隔直、增益调节、软限幅和实时电平表）。
+- **内置纯 C CoreAudio 虚拟麦克风驱动（`Driver/RemoteTalkMic.driver`）**：零 GPL 依赖（约 70 KB），声明 `kAudioDeviceTransportTypeUSB` 以兼容微信输入法、豆包输入法等工具；Output 不可成为系统默认扬声器。
+- **远程桌面语音中转浮窗（`RemotePasteRelay`）**：在 Microsoft Remote Desktop Beta / 向日葵 / ToDesk 等远程桌面窗口前台说话时，自动弹出极简原生输入框接住微信输入法文字（不带起后台设置大窗口），松开后自动复制到 Mac 剪贴板（通过剪贴板共享直接粘贴到远程电脑），并可选自动发送 `Cmd+V`。
+- **按键映射**：为方向键、返回、Home、OK、语音/助手、侧边音量等固定按钮设置动作，支持“按住快捷键”和“单击快捷键”，以及 Fn、Control、Option、Command、Shift 组合键录入。
+- **自动切换默认输入**：收音时自动切换系统默认输入为 `RemoteTalk Mic`，松开后自动恢复原麦克风（不影响日常会议或通话）。
 - 自动识别本机**微信输入法**的语音快捷键和语音输入方式。
-- 其他输入法可在 RemoteTalk 中手动录入自己的语音快捷键。
-- 显示遥控器 HID 连接状态、独占/共享监听状态和权限状态。
+- 显示遥控器 HID 连接状态、ATVV 音频连接状态、独占/共享监听状态和权限状态。
 - 支持音量、静音、播放/暂停、上一首和下一首。
 
 ## 安装
 
-1. 下载 `RemoteTalk-1.3.2.zip` 并解压。
+1. 下载 `RemoteTalk-1.4.3.zip` 并解压。
 2. 把 `RemoteTalk.app` 移动到“应用程序”。
 3. 首次打开时，如果 macOS 提示开发者无法验证，请右键点击 App，选择“打开”。
 4. 在 RemoteTalk 中分别允许：
+   - 蓝牙（用于接收遥控器麦克风音频和语音键事件）
    - 辅助功能
    - 输入监控
+5. 在“遥控器麦克风（ATVV 蓝牙语音）”卡片中点击 **“安装 RemoteTalk Mic 驱动”**（输入一次管理员密码即可完成安装）。
 
 > 当前发布包使用 ad-hoc 签名，未经过 Apple 公证。更新或替换 App 后，建议在“系统设置 → 隐私与安全性”中把 RemoteTalk 的两项权限关闭再打开一次。
+
+## 远程桌面语音输入（推荐）
+
+在 `Microsoft Remote Desktop Beta`、向日葵、ToDesk 等远程桌面内无需开启远程麦克风重定向（保持 Mac 剪贴板共享开启即可）：
+
+1. 确认 RemoteTalk 中 **“远程桌面语音中转浮窗（推荐）”** 已开启。
+2. 若平时系统默认输入是 Mac 自带麦克风，请保持 **“收音时自动切换系统默认输入为 RemoteTalk Mic（松开恢复）”** 勾选。
+3. 在远程桌面里直接按住遥控器语音键说话，底部会弹出极简原生暂存框接住微信输入法文字；松开后自动复制到剪贴板并交回焦点。
+4. 如希望连粘贴都自动完成，可勾选 **“复制到剪贴板后自动发送 Cmd+V 粘贴到远程桌面”**。
 
 ## 微信按住说话快速配置
 
 1. 确认遥控器已通过蓝牙连接到 Mac。
-2. 打开 RemoteTalk，在左侧遥控器示意图中选择“返回”。
+2. 打开 RemoteTalk，在左侧遥控器示意图中选择“语音 / 助手”（或“返回”）。
 3. 将按钮动作设为“按住快捷键”。
 4. 点击“使用微信快捷键”，或录入微信输入法中实际使用的语音快捷键。
-5. 打开一个微信聊天输入框。
-6. 按住遥控器“返回”键开始说话，松开后结束。
+5. 打开一个微信聊天输入框（或在远程桌面内直接使用语音中转浮窗）。
+6. 按住对应按键开始说话，松开后结束。
 
 RemoteTalk 会自动读取**微信输入法**的语音设置；如果读取失败，请点击“刷新识别”。
 
@@ -67,7 +79,12 @@ RemoteTalk 会自动读取**微信输入法**的语音设置；如果读取失�
 
 ### 能否使用遥控器自己的麦克风
 
-当前版本不支持，也不创建虚拟麦克风。语音直接来自 macOS 系统麦克风。真正使用遥控器麦克风需要额外实现 Android TV Voice over BLE（ATVV）音频协议、音频解码和虚拟麦克风路由。
+可以。RemoteTalk 已内置 **ATVV over BLE** 协议栈与纯 C **`RemoteTalkMic.driver`** 虚拟麦克风驱动：
+
+1. 在 RemoteTalk 设置中打开“启用遥控器内置麦克风（ATVV over BLE）”，并允许蓝牙权限。
+2. 点击 **“安装 RemoteTalk Mic 驱动”**（需要一次管理员密码；驱动会安装到 `/Library/Audio/Plug-Ins/HAL/RemoteTalkMic.driver` 并重启 `coreaudiod`）。如需卸载，可在同一区域点击“卸载驱动”，或运行 `Driver/uninstall_driver.sh`。
+3. `RemoteTalk Mic` 驱动已就绪后即可直接使用，不依赖第三方虚拟声卡。
+4. 注意：部分 macOS 安全策略可能拦截 ad-hoc 签名的 HAL 插件；如果安装并重启 `coreaudiod` 后系统仍未列出 `RemoteTalk Mic`，请使用 Developer ID 或本地受信任代码签名证书重新运行 `Driver/build_driver.sh` 后安装。
 
 ### 隐私说明
 
@@ -84,12 +101,13 @@ RemoteTalk 不上传音频，也不访问网络。它只在本地读取微信输
 构建结果：
 
 - `RemoteTalk.app`
-- `dist/RemoteTalk-1.3.2.zip`
+- `dist/RemoteTalk-1.4.3.zip`
 
 ## 已知限制
 
 - 仅支持固定型号 `G9N9N`。
 - 当前发布包仅包含 Apple Silicon（arm64）版本。
-- “语音 / 助手”和独立“−”键不在当前可确认的 HID 预设中。
+- 独立“−”键不在当前可确认的 HID 预设中；“语音 / 助手”键已通过 BLE ATVV 协议（`0x08` / `0x00`）接入。
+- 内置 `RemoteTalkMic.driver` 默认使用 ad-hoc 签名；若 macOS 版本拦截 ad-hoc HAL 插件，需使用受信任签名证书重新构建驱动。
 - 自动识别快捷键只针对微信输入法，其他输入法需要手动录入。
 - App 使用 ad-hoc 签名，未经过 Apple 公证。

@@ -195,6 +195,9 @@ final class KeyBridge: NSObject {
     var onStateChange: (() -> Void)?
     var onCapture: ((Hotkey) -> Void)?
     var onError: ((String) -> Void)?
+    var onHoldActionBegin: ((RemoteButton, Hotkey, @escaping () -> Void) -> Bool)?
+    var onHoldActionEnd: ((RemoteButton) -> Void)?
+    private var delayedActionWorkItem: DispatchWorkItem?
 
     var mappingEnabled: Bool {
         get { UserDefaults.standard.object(forKey: enabledKeyName) as? Bool ?? true }
@@ -475,9 +478,19 @@ final class KeyBridge: NSObject {
         case .holdShortcut:
             guard let hotkey = action.hotkey else { return }
             if isRelease {
+                delayedActionWorkItem?.cancel()
+                delayedActionWorkItem = nil
                 if heldAction?.button == button { endHeldAction() }
+                onHoldActionEnd?(button)
             } else if heldAction == nil {
-                beginAction(hotkey, button: button)
+                let startHotkey = { [weak self] in
+                    guard let self, self.heldAction == nil else { return }
+                    self.beginAction(hotkey, button: button)
+                }
+                if onHoldActionBegin?(button, hotkey, startHotkey) == true {
+                    return
+                }
+                startHotkey()
             }
         case .tapShortcut:
             guard !isRelease, let hotkey = action.hotkey else { return }
@@ -487,6 +500,14 @@ final class KeyBridge: NSObject {
             guard !isRelease, let keyType = action.kind.systemKeyType else { return }
             postSystemKey(keyType)
         }
+    }
+
+    func triggerRemoteButtonDown(_ button: RemoteButton) {
+        remoteButtonDown(button)
+    }
+
+    func triggerRemoteButtonUp(_ button: RemoteButton) {
+        remoteButtonUp(button)
     }
 
     private func remoteButtonDown(_ button: RemoteButton) {
@@ -608,7 +629,26 @@ final class KeyBridge: NSObject {
         endHeldAction()
     }
 
+    func scheduleDelayedHoldStart(_ work: @escaping () -> Void, delay: TimeInterval) {
+        delayedActionWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.delayedActionWorkItem = nil
+            work()
+        }
+        delayedActionWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    func sendPasteCommand() {
+        let cmdFlags: CGEventFlags = [.maskCommand]
+        let vKeyCode: Int64 = 9 // 'V'
+        post(.keyDown, keyCode: vKeyCode, flags: cmdFlags)
+        post(.keyUp, keyCode: vKeyCode, flags: cmdFlags)
+    }
+
     private func resetAllActions() {
+        delayedActionWorkItem?.cancel()
+        delayedActionWorkItem = nil
         resetHeldAction()
         suppressedNativeKeys.removeAll()
         suppressedSystemKeys.removeAll()
