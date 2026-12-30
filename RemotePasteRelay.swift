@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 import Foundation
 
 /// Floating native macOS text input panel used when dictating while a remote
@@ -49,14 +48,13 @@ final class RemotePasteRelay: NSObject, NSTextViewDelegate {
     private var keyReleased = false
     private var finalizeWorkItem: DispatchWorkItem?
     private var timeoutWorkItem: DispatchWorkItem?
-    private var onPasteCallback: (() -> Void)?
 
     var onStatusMessage: ((String) -> Void)?
     var onPerformPaste: (() -> Void)?
     var onWillShowPanel: (() -> Void)?
 
     /// Returns true if the current frontmost application is a known remote desktop client.
-    func isFrontmostRemoteDesktop() -> Bool {
+    private func isFrontmostRemoteDesktop() -> Bool {
         guard let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
             return false
         }
@@ -69,13 +67,8 @@ final class RemotePasteRelay: NSObject, NSTextViewDelegate {
         return isActive || isFrontmostRemoteDesktop()
     }
 
-    var isPanelVisible: Bool {
-        isActive && (panel?.isVisible == true)
-    }
-
     /// Shows the compact native input panel and takes focus so WeType can commit text cleanly.
-    func beginSession(onPaste: (() -> Void)? = nil) {
-        onPasteCallback = onPaste ?? onPerformPaste
+    func beginSession() {
         finalizeWorkItem?.cancel()
         finalizeWorkItem = nil
         timeoutWorkItem?.cancel()
@@ -104,6 +97,7 @@ final class RemotePasteRelay: NSObject, NSTextViewDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(textView)
+        scheduleTimeout(delay: 60.0)
     }
 
     /// Marks the voice button as released and starts the commit/auto-copy timer.
@@ -209,7 +203,7 @@ final class RemotePasteRelay: NSObject, NSTextViewDelegate {
 
         let shouldAutoPaste = autoPasteEnabled
         let savedTarget = targetApp
-        let pasteAction = onPasteCallback
+        let pasteAction = onPerformPaste
 
         finalizeWorkItem?.cancel()
         finalizeWorkItem = nil

@@ -144,11 +144,9 @@ final class WeTypeVoiceDetector {
         "voicePTTHotKey",
         "voicePTTShortcut_keyCodes",
         "voicePTTShortcut_modifiers",
-        "voicePTTShortcut_tapCount",
         "voiceToggleHotKey",
         "voiceToggleShortcut_keyCodes",
         "voiceToggleShortcut_modifiers",
-        "voiceToggleShortcut_tapCount",
         "voiceRecorderShortcut_enabled",
     ]
 

@@ -20,9 +20,9 @@ final class SettingsModel: ObservableObject {
     @Published var autoSwitchDefaultInput: Bool
     @Published var remoteMicGain: Double
     @Published private(set) var atvvState: ATVVConnectionState = .disabled
+    @Published private(set) var atvvLastError: String?
     @Published private(set) var audioLevel: Float = 0
-    @Published private(set) var loopbackDevices: [AudioDeviceDescriptor] = []
-    @Published var selectedAudioDeviceUID: String?
+    @Published private(set) var remoteTalkMicDevice: AudioDeviceDescriptor?
     @Published private(set) var driverInstalled = false
     @Published private(set) var isManualMicOpen = false
     @Published var remotePasteRelayEnabled: Bool
@@ -40,7 +40,6 @@ final class SettingsModel: ObservableObject {
     private static let remoteMicEnabledKey = "remoteMicEnabled"
     private static let autoSwitchInputKey = "remoteMicAutoSwitchInput"
     private static let remoteMicGainKey = "remoteMicGain"
-    private static let targetDeviceUIDKey = "remoteMicTargetUID"
     var requestAccessibility: () -> Void = {}
     var requestInputMonitoring: () -> Void = {}
 
@@ -53,7 +52,6 @@ final class SettingsModel: ObservableObject {
         autoSwitchDefaultInput = UserDefaults.standard.object(forKey: Self.autoSwitchInputKey) as? Bool ?? true
         let storedGain = UserDefaults.standard.double(forKey: Self.remoteMicGainKey)
         remoteMicGain = storedGain > 0 ? min(4.0, max(1.0, storedGain)) : 2.0
-        selectedAudioDeviceUID = UserDefaults.standard.string(forKey: Self.targetDeviceUIDKey)
         selectedRemoteButton = RemoteButton(
             rawValue: UserDefaults.standard.string(forKey: Self.remoteButtonDefaultsKey) ?? ""
         ) ?? .back
@@ -61,7 +59,6 @@ final class SettingsModel: ObservableObject {
         remotePasteRelayEnabled = pasteRelay.isEnabled
         remotePasteRelayAutoPaste = pasteRelay.autoPasteEnabled
         audioRouter.autoSwitchDefaultInput = autoSwitchDefaultInput
-        audioRouter.selectDevice(uid: selectedAudioDeviceUID)
         refreshAudioDevices()
         configurePasteRelay()
         configureATVVClient()
@@ -116,6 +113,7 @@ final class SettingsModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.atvvState = newState
+                self.atvvLastError = self.atvvClient.lastError
                 if !newState.isStreaming {
                     self.isManualMicOpen = false
                 }
@@ -161,8 +159,7 @@ final class SettingsModel: ObservableObject {
                 self.delayedPressWorkItem?.cancel()
 
                 // Switch default input to the virtual mic BEFORE triggering the input method hotkey
-                if self.remoteMicEnabled {
-                    _ = self.audioRouter.startStream()
+                if self.remoteMicEnabled && self.audioRouter.startStream() {
                     let pressWork = DispatchWorkItem { [weak self] in
                         guard let self, self.voiceSessionGeneration == gen else { return }
                         self.bridge.triggerRemoteButtonDown(.assistant)
@@ -186,6 +183,7 @@ final class SettingsModel: ObservableObject {
 
     func startRemoteMicIfNeeded() {
         refreshAudioDevices()
+        audioRouter.recoverDefaultInputIfStuck()
         if remoteMicEnabled {
             atvvClient.startIfNeeded()
         }
@@ -205,6 +203,10 @@ final class SettingsModel: ObservableObject {
         UserDefaults.standard.set(value, forKey: Self.remoteMicEnabledKey)
         atvvClient.enabled = value
         if !value {
+            delayedPressWorkItem?.cancel()
+            delayedPressWorkItem = nil
+            delayedStopWorkItem?.cancel()
+            delayedStopWorkItem = nil
             audioRouter.stopStream()
             isManualMicOpen = false
             audioLevel = 0
@@ -225,25 +227,9 @@ final class SettingsModel: ObservableObject {
         atvvClient.gain = Float(clamped)
     }
 
-    func setSelectedAudioDeviceUID(_ uid: String?) {
-        selectedAudioDeviceUID = uid
-        if let uid {
-            UserDefaults.standard.set(uid, forKey: Self.targetDeviceUIDKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.targetDeviceUIDKey)
-        }
-        audioRouter.selectDevice(uid: uid)
-    }
-
     func refreshAudioDevices() {
         driverInstalled = audioRouter.isDriverInstalledOnDisk
-        loopbackDevices = audioRouter.availableLoopbackDevices
-        if let current = selectedAudioDeviceUID,
-           !loopbackDevices.contains(where: { $0.uid == current }) {
-            selectedAudioDeviceUID = audioRouter.activeDevice?.uid
-        } else if selectedAudioDeviceUID == nil {
-            selectedAudioDeviceUID = audioRouter.activeDevice?.uid
-        }
+        remoteTalkMicDevice = audioRouter.activeDevice
     }
 
     func reconnectATVV() {
@@ -262,7 +248,10 @@ final class SettingsModel: ObservableObject {
             return
         }
         if isManualMicOpen || atvvState.isStreaming {
+            delayedStopWorkItem?.cancel()
+            delayedStopWorkItem = nil
             atvvClient.closeMic()
+            audioRouter.stopStream()
             isManualMicOpen = false
             statusMessage = "已关闭遥控器麦克风测试。"
         } else {
@@ -274,7 +263,7 @@ final class SettingsModel: ObservableObject {
     }
 
     var remoteMicDriverStatusText: String {
-        if let active = audioRouter.activeDevice {
+        if let active = remoteTalkMicDevice {
             return "RemoteTalk Mic 已就绪（\(Int(active.sampleRate)) Hz · USB 伪装模式）"
         }
         if driverInstalled {
@@ -284,7 +273,7 @@ final class SettingsModel: ObservableObject {
     }
 
     var isRemoteTalkMicReady: Bool {
-        audioRouter.activeDevice != nil
+        remoteTalkMicDevice != nil
     }
 
     var canInstallBundledDriver: Bool {
@@ -317,8 +306,7 @@ final class SettingsModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 self.refreshAudioDevices()
                 if ok {
-                    self.selectedAudioDeviceUID = self.audioRouter.activeDevice?.uid
-                    self.statusMessage = self.audioRouter.activeDevice?.isRemoteTalkMic == true
+                    self.statusMessage = self.isRemoteTalkMicReady
                         ? "RemoteTalk Mic 驱动已安装并加载成功。"
                         : "驱动已复制并重启 coreaudiod。若系统未显示 RemoteTalk Mic，可能是 macOS 拦截了 ad-hoc 签名 HAL 插件。"
                 } else {
@@ -406,6 +394,16 @@ final class SettingsModel: ObservableObject {
             && !isCapturing
     }
 
+    var isStatusHealthy: Bool {
+        inputMonitoringGranted
+            && bridgeRunning
+            && accessibilityGranted
+            && !isCapturing
+            && enabled
+            && bridge.hidConnected
+            && configuredMappingCount > 0
+    }
+
     var statusTitle: String {
         if !inputMonitoringGranted { return "需要输入监控权限" }
         if !bridgeRunning { return "按键监听未启动" }
@@ -427,15 +425,15 @@ final class SettingsModel: ObservableObject {
 
     func refresh() {
         enabled = bridge.mappingEnabled
-        voiceConfiguration = voiceDetector.detect()
-        isCapturing = bridge.isCapturingHotkey
+        isCapturing = bridge.isCapturing
         accessibilityGranted = AXIsProcessTrusted()
         inputMonitoringGranted = CGPreflightListenEventAccess()
         bridgeRunning = bridge.isRunning
     }
 
-    func refreshVoiceConfiguration() {
+    func refreshVoiceConfiguration(silent: Bool = false) {
         voiceConfiguration = voiceDetector.detect()
+        guard !silent else { return }
         if voiceConfiguration.shortcut != nil {
             statusMessage = "识别已刷新：\(voiceKeyName) · \(voiceInputMode)。"
         } else {
@@ -475,7 +473,7 @@ final class SettingsModel: ObservableObject {
             return
         }
         recordingButton = button
-        bridge.beginCapture(.hotkey)
+        bridge.beginCapture()
         statusMessage = "请为“\(button.title)”按住 Fn 等修饰键再按目标键，或单独按一个键。"
         refresh()
     }
@@ -678,18 +676,18 @@ private struct RemoteDiagram: View {
     @ObservedObject var model: SettingsModel
     @State private var hoveredButton: RemoteButton?
 
-    private var remoteControlImage: NSImage? {
+    private static let remoteControlImage: NSImage? = {
         guard let url = Bundle.main.url(forResource: "RemoteControl", withExtension: "jpeg") else {
             return nil
         }
         return NSImage(contentsOf: url)
-    }
+    }()
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                if let remoteControlImage {
-                    Image(nsImage: remoteControlImage)
+                if let image = Self.remoteControlImage {
+                    Image(nsImage: image)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
@@ -706,17 +704,8 @@ private struct RemoteDiagram: View {
                     )
                 }
 
-                ForEach(RemoteButton.allCases.filter { !$0.isSideButton }) { button in
+                ForEach(RemoteButton.allCases) { button in
                     remoteButton(button, size: geometry.size)
-                }
-
-                ForEach(RemoteButton.allCases.filter { $0.isSideButton }) { button in
-                    RemoteSideControl(
-                        button: button,
-                        model: model,
-                        hoveredButton: $hoveredButton
-                    )
-                    .offset(offset(for: button, in: geometry.size))
                 }
 
                 ForEach(RemoteButton.allCases.filter { $0.isSideButton }) { button in
@@ -818,35 +807,6 @@ private struct RemoteSideConnector: View {
         }
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(false)
-    }
-}
-
-private struct RemoteSideControl: View {
-    let button: RemoteButton
-    @ObservedObject var model: SettingsModel
-    @Binding var hoveredButton: RemoteButton?
-
-    var body: some View {
-        Button {
-            model.selectRemoteButton(button)
-        } label: {
-            ZStack {
-                RemoteButtonMarker(
-                    button: button,
-                    selected: model.selectedRemoteButton == button,
-                    configured: model.bridge.action(for: button).kind != .passthrough,
-                    hovered: hoveredButton == button
-                )
-            }
-            .frame(width: button.hitTargetSize, height: button.hitTargetSize)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            hoveredButton = hovering ? button : nil
-        }
-        .accessibilityLabel("配置\(button.title)")
-        .help("配置“\(button.title)”的动作")
     }
 }
 
@@ -1097,7 +1057,7 @@ struct SettingsView: View {
                             }
                         }
 
-                        if let err = model.atvvClient.lastError, !err.isEmpty {
+                        if let err = model.atvvLastError, !err.isEmpty {
                             Text("提示：\(err)")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
@@ -1326,10 +1286,10 @@ struct SettingsView: View {
         }
     }
 
-    private var appIcon: NSImage? {
+    private static let appIcon: NSImage? = {
         guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") else { return nil }
         return NSImage(contentsOf: url)
-    }
+    }()
 
     private var appVersion: String {
         guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
@@ -1339,7 +1299,7 @@ struct SettingsView: View {
 
     private var header: some View {
         HStack(spacing: 14) {
-            if let appIcon {
+            if let appIcon = Self.appIcon {
                 Image(nsImage: appIcon)
                     .resizable()
                     .scaledToFit()
@@ -1370,9 +1330,10 @@ struct SettingsView: View {
     }
 
     private var statusBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: model.statusTitle == "遥控器已连接，按键映射已启用" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(model.statusTitle == "遥控器已连接，按键映射已启用" ? Color.green : Color.orange)
+        let healthy = model.isStatusHealthy
+        return HStack(spacing: 10) {
+            Image(systemName: healthy ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(healthy ? Color.green : Color.orange)
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.statusTitle)
                     .font(.callout.weight(.semibold))
@@ -1385,7 +1346,7 @@ struct SettingsView: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill((model.statusTitle == "遥控器已连接，按键映射已启用" ? Color.green : Color.orange).opacity(0.10))
+                .fill((healthy ? Color.green : Color.orange).opacity(0.10))
         )
     }
 
@@ -1486,7 +1447,7 @@ final class SettingsWindowController: NSWindowController {
         super.init(window: window)
     }
 
-        required init?(coder: NSCoder) {
+    required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 }

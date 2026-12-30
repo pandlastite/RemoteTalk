@@ -64,24 +64,22 @@ typedef struct {
     AudioServerPlugInHostRef          host;
 
     pthread_mutex_t                   stateMutex;
-    Float64                           sampleRate;
+    _Atomic Float64                   sampleRate;
     UInt64                            ioClientCount;
     bool                              boxAcquired;
-    bool                              inputMuted;
-    Float32                           inputVolumeScalar;
+    _Atomic bool                      inputMuted;
+    _Atomic Float32                   inputVolumeScalar;
     bool                              streamActiveInput;
     bool                              streamActiveOutput;
 
     /* Clock anchor */
     mach_timebase_info_data_t         timebase;
-    Float64                           hostTicksPerFrame;
-    UInt64                            anchorHostTime;
-    Float64                           anchorSampleTime;
-    UInt64                            timestampSeed;
+    _Atomic Float64                   hostTicksPerFrame;
+    _Atomic UInt64                    anchorHostTime;
+    _Atomic UInt64                    timestampSeed;
 
     /* Zero-alloc loopback ring buffer (interleaved Float32 stereo) */
     Float32                           ringBuffer[kRingBufferFrames * kNumChannels];
-    _Atomic UInt64                    lastWriteSampleTime;
     _Atomic UInt64                    lastWriteHostTime;
 } RTDriverState;
 
@@ -97,7 +95,8 @@ static void rt_update_ticks_per_frame(void) {
         mach_timebase_info(&gState.timebase);
     }
     Float64 hostTicksPerSecond = 1.0e9 * ((Float64)gState.timebase.denom / (Float64)gState.timebase.numer);
-    gState.hostTicksPerFrame = hostTicksPerSecond / gState.sampleRate;
+    Float64 rate = atomic_load_explicit(&gState.sampleRate, memory_order_relaxed);
+    atomic_store_explicit(&gState.hostTicksPerFrame, hostTicksPerSecond / rate, memory_order_relaxed);
 }
 
 static Float32 rt_scalar_to_db(Float32 scalar) {
@@ -126,45 +125,33 @@ static AudioStreamBasicDescription rt_make_asbd(Float64 sampleRate) {
     return asbd;
 }
 
-static void rt_write_cfstring(const void* str, UInt32 inDataSize, UInt32* outDataSize, void* outData, OSStatus* err) {
-    if (inDataSize < sizeof(CFStringRef)) {
-        *err = kAudioHardwareBadPropertySizeError;
-        return;
-    }
+static OSStatus rt_write_cfstring(const void* str, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
+    if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
     CFRetain((CFTypeRef)str);
     *((CFStringRef*)outData) = (CFStringRef)str;
     *outDataSize = sizeof(CFStringRef);
-    *err = kAudioHardwareNoError;
+    return kAudioHardwareNoError;
 }
 
-static void rt_write_u32(UInt32 val, UInt32 inDataSize, UInt32* outDataSize, void* outData, OSStatus* err) {
-    if (inDataSize < sizeof(UInt32)) {
-        *err = kAudioHardwareBadPropertySizeError;
-        return;
-    }
+static OSStatus rt_write_u32(UInt32 val, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
+    if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
     *((UInt32*)outData) = val;
     *outDataSize = sizeof(UInt32);
-    *err = kAudioHardwareNoError;
+    return kAudioHardwareNoError;
 }
 
-static void rt_write_f64(Float64 val, UInt32 inDataSize, UInt32* outDataSize, void* outData, OSStatus* err) {
-    if (inDataSize < sizeof(Float64)) {
-        *err = kAudioHardwareBadPropertySizeError;
-        return;
-    }
+static OSStatus rt_write_f64(Float64 val, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
+    if (inDataSize < sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
     *((Float64*)outData) = val;
     *outDataSize = sizeof(Float64);
-    *err = kAudioHardwareNoError;
+    return kAudioHardwareNoError;
 }
 
-static void rt_write_f32(Float32 val, UInt32 inDataSize, UInt32* outDataSize, void* outData, OSStatus* err) {
-    if (inDataSize < sizeof(Float32)) {
-        *err = kAudioHardwareBadPropertySizeError;
-        return;
-    }
+static OSStatus rt_write_f32(Float32 val, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
+    if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
     *((Float32*)outData) = val;
     *outDataSize = sizeof(Float32);
-    *err = kAudioHardwareNoError;
+    return kAudioHardwareNoError;
 }
 
 static bool rt_is_valid_sample_rate(Float64 rate) {
@@ -326,11 +313,11 @@ static OSStatus rt_PerformDeviceConfigurationChange(
     pthread_mutex_lock(&gState.stateMutex);
     Float64 requested = (Float64)inChangeAction;
     if (rt_is_valid_sample_rate(requested)) {
-        gState.sampleRate = requested;
+        atomic_store_explicit(&gState.sampleRate, requested, memory_order_relaxed);
         rt_update_ticks_per_frame();
         memset(gState.ringBuffer, 0, sizeof(gState.ringBuffer));
-        atomic_store_explicit(&gState.lastWriteSampleTime, 0, memory_order_release);
-        gState.timestampSeed += 1;
+        atomic_store_explicit(&gState.lastWriteHostTime, 0, memory_order_release);
+        atomic_fetch_add_explicit(&gState.timestampSeed, 1, memory_order_relaxed);
     }
     pthread_mutex_unlock(&gState.stateMutex);
     return kAudioHardwareNoError;
@@ -406,20 +393,15 @@ static OSStatus rt_PlugIn_GetPropertyData(
     UInt32* outSize,
     void* outData
 ) {
-    OSStatus err = kAudioHardwareUnknownPropertyError;
     switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
-            rt_write_u32(kAudioObjectClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioObjectClassID, inSize, outSize, outData);
         case kAudioObjectPropertyClass:
-            rt_write_u32(kAudioPlugInClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioPlugInClassID, inSize, outSize, outData);
         case kAudioObjectPropertyOwner:
-            rt_write_u32(kAudioObjectUnknown, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioObjectUnknown, inSize, outSize, outData);
         case kAudioObjectPropertyManufacturer:
-            rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData);
         case kAudioObjectPropertyOwnedObjects: {
             UInt32 maxItems = inSize / (UInt32)sizeof(AudioObjectID);
             UInt32 written = rt_collect_plugin_owned(qualSize, qualData, (AudioObjectID*)outData, maxItems);
@@ -427,8 +409,7 @@ static OSStatus rt_PlugIn_GetPropertyData(
             return kAudioHardwareNoError;
         }
         case kAudioPlugInPropertyBoxList:
-            rt_write_u32(kObjectID_Box, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_Box, inSize, outSize, outData);
         case kAudioPlugInPropertyTranslateUIDToBox: {
             if (qualSize < sizeof(CFStringRef) || qualData == NULL) {
                 return kAudioHardwareBadPropertySizeError;
@@ -438,12 +419,10 @@ static OSStatus rt_PlugIn_GetPropertyData(
             if (uid && CFStringCompare(uid, kBoxUID, 0) == kCFCompareEqualTo) {
                 matched = kObjectID_Box;
             }
-            rt_write_u32(matched, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(matched, inSize, outSize, outData);
         }
         case kAudioPlugInPropertyDeviceList:
-            rt_write_u32(kObjectID_Device, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_Device, inSize, outSize, outData);
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             if (qualSize < sizeof(CFStringRef) || qualData == NULL) {
                 return kAudioHardwareBadPropertySizeError;
@@ -453,12 +432,10 @@ static OSStatus rt_PlugIn_GetPropertyData(
             if (uid && CFStringCompare(uid, kDeviceUID, 0) == kCFCompareEqualTo) {
                 matched = kObjectID_Device;
             }
-            rt_write_u32(matched, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(matched, inSize, outSize, outData);
         }
         case kAudioPlugInPropertyResourceBundle:
-            rt_write_cfstring(CFSTR(""), inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(CFSTR(""), inSize, outSize, outData);
         default:
             return kAudioHardwareUnknownPropertyError;
     }
@@ -527,48 +504,36 @@ static OSStatus rt_Box_GetPropertyData(
     UInt32* outSize,
     void* outData
 ) {
-    OSStatus err = kAudioHardwareUnknownPropertyError;
     switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
-            rt_write_u32(kAudioObjectClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioObjectClassID, inSize, outSize, outData);
         case kAudioObjectPropertyClass:
-            rt_write_u32(kAudioBoxClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioBoxClassID, inSize, outSize, outData);
         case kAudioObjectPropertyOwner:
-            rt_write_u32(kObjectID_PlugIn, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_PlugIn, inSize, outSize, outData);
         case kAudioObjectPropertyName:
-            rt_write_cfstring(kDeviceName, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceName, inSize, outSize, outData);
         case kAudioObjectPropertyManufacturer:
-            rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData);
         case kAudioBoxPropertyBoxUID:
-            rt_write_cfstring(kBoxUID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kBoxUID, inSize, outSize, outData);
         case kAudioBoxPropertyTransportType:
-            rt_write_u32(kAudioDeviceTransportTypeUSB, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioDeviceTransportTypeUSB, inSize, outSize, outData);
         case kAudioBoxPropertyHasAudio:
-            rt_write_u32(1, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(1, inSize, outSize, outData);
         case kAudioBoxPropertyHasVideo:
         case kAudioBoxPropertyHasMIDI:
         case kAudioBoxPropertyIsProtected:
         case kAudioBoxPropertyAcquisitionFailed:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioBoxPropertyAcquired: {
             pthread_mutex_lock(&gState.stateMutex);
             UInt32 acq = gState.boxAcquired ? 1 : 0;
             pthread_mutex_unlock(&gState.stateMutex);
-            rt_write_u32(acq, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(acq, inSize, outSize, outData);
         }
         case kAudioBoxPropertyDeviceList:
-            rt_write_u32(kObjectID_Device, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_Device, inSize, outSize, outData);
         case kAudioObjectPropertyOwnedObjects:
         case kAudioBoxPropertyClockDeviceList:
             *outSize = 0;
@@ -692,82 +657,54 @@ static OSStatus rt_Device_GetPropertyData(
     UInt32* outSize,
     void* outData
 ) {
-    OSStatus err = kAudioHardwareUnknownPropertyError;
     switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
-            rt_write_u32(kAudioObjectClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioObjectClassID, inSize, outSize, outData);
         case kAudioObjectPropertyClass:
-            rt_write_u32(kAudioDeviceClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioDeviceClassID, inSize, outSize, outData);
         case kAudioObjectPropertyOwner:
-            rt_write_u32(kObjectID_PlugIn, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_PlugIn, inSize, outSize, outData);
         case kAudioObjectPropertyName:
-            rt_write_cfstring(kDeviceName, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceName, inSize, outSize, outData);
         case kAudioObjectPropertyManufacturer:
-            rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceManufacturer, inSize, outSize, outData);
         case kAudioDevicePropertyDeviceUID:
-            rt_write_cfstring(kDeviceUID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceUID, inSize, outSize, outData);
         case kAudioDevicePropertyModelUID:
-            rt_write_cfstring(kDeviceModelUID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(kDeviceModelUID, inSize, outSize, outData);
         case kAudioDevicePropertyTransportType:
-            rt_write_u32(kAudioDeviceTransportTypeUSB, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioDeviceTransportTypeUSB, inSize, outSize, outData);
         case kAudioDevicePropertyRelatedDevices:
-            rt_write_u32(kObjectID_Device, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_Device, inSize, outSize, outData);
         case kAudioDevicePropertyClockDomain:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioDevicePropertyClockAlgorithm:
-            rt_write_u32(kAudioDeviceClockAlgorithmSimpleIIR, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioDeviceClockAlgorithmSimpleIIR, inSize, outSize, outData);
         case kAudioDevicePropertyClockIsStable:
-            rt_write_u32(1, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(1, inSize, outSize, outData);
         case kAudioDevicePropertyDeviceIsAlive:
-            rt_write_u32(1, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(1, inSize, outSize, outData);
         case kAudioDevicePropertyDeviceIsRunning: {
             pthread_mutex_lock(&gState.stateMutex);
             UInt32 running = gState.ioClientCount > 0 ? 1 : 0;
             pthread_mutex_unlock(&gState.stateMutex);
-            rt_write_u32(running, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(running, inSize, outSize, outData);
         }
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-            if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                rt_write_u32(1, inSize, outSize, outData, &err);
-            } else {
-                rt_write_u32(0, inSize, outSize, outData, &err);
-            }
-            return err;
+            return rt_write_u32(addr->mScope == kAudioObjectPropertyScopeInput ? 1 : 0, inSize, outSize, outData);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioDevicePropertyLatency:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioDevicePropertySafetyOffset:
-            rt_write_u32(64, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(64, inSize, outSize, outData);
         case kAudioDevicePropertyIsHidden:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioDevicePropertyZeroTimeStampPeriod:
-            rt_write_u32(kClockPeriodFrames, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kClockPeriodFrames, inSize, outSize, outData);
         case kAudioDevicePropertyNominalSampleRate: {
-            pthread_mutex_lock(&gState.stateMutex);
-            Float64 rate = gState.sampleRate;
-            pthread_mutex_unlock(&gState.stateMutex);
-            rt_write_f64(rate, inSize, outSize, outData, &err);
-            return err;
+            Float64 rate = atomic_load_explicit(&gState.sampleRate, memory_order_relaxed);
+            return rt_write_f64(rate, inSize, outSize, outData);
         }
         case kAudioDevicePropertyAvailableNominalSampleRates: {
             UInt32 needed = kNumSupportedSampleRates * (UInt32)sizeof(AudioValueRange);
@@ -803,12 +740,10 @@ static OSStatus rt_Device_GetPropertyData(
         }
         case kAudioDevicePropertyStreams: {
             if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                rt_write_u32(kObjectID_Stream_Input, inSize, outSize, outData, &err);
-                return err;
+                return rt_write_u32(kObjectID_Stream_Input, inSize, outSize, outData);
             }
             if (addr->mScope == kAudioObjectPropertyScopeOutput) {
-                rt_write_u32(kObjectID_Stream_Output, inSize, outSize, outData, &err);
-                return err;
+                return rt_write_u32(kObjectID_Stream_Output, inSize, outSize, outData);
             }
             UInt32 needed = 2 * sizeof(AudioObjectID);
             if (inSize < needed) return kAudioHardwareBadPropertySizeError;
@@ -903,45 +838,33 @@ static OSStatus rt_Stream_GetPropertyData(
     void* outData
 ) {
     bool isInput = (obj == kObjectID_Stream_Input);
-    OSStatus err = kAudioHardwareUnknownPropertyError;
     switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
-            rt_write_u32(kAudioObjectClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioObjectClassID, inSize, outSize, outData);
         case kAudioObjectPropertyClass:
-            rt_write_u32(kAudioStreamClassID, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kAudioStreamClassID, inSize, outSize, outData);
         case kAudioObjectPropertyOwner:
-            rt_write_u32(kObjectID_Device, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(kObjectID_Device, inSize, outSize, outData);
         case kAudioObjectPropertyName:
-            rt_write_cfstring(isInput ? kInputStreamName : kOutputStreamName, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_cfstring(isInput ? kInputStreamName : kOutputStreamName, inSize, outSize, outData);
         case kAudioStreamPropertyIsActive: {
             pthread_mutex_lock(&gState.stateMutex);
             UInt32 active = (isInput ? gState.streamActiveInput : gState.streamActiveOutput) ? 1 : 0;
             pthread_mutex_unlock(&gState.stateMutex);
-            rt_write_u32(active, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(active, inSize, outSize, outData);
         }
         case kAudioStreamPropertyDirection:
-            rt_write_u32(isInput ? 1 : 0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(isInput ? 1 : 0, inSize, outSize, outData);
         case kAudioStreamPropertyTerminalType:
-            rt_write_u32(isInput ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(isInput ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker, inSize, outSize, outData);
         case kAudioStreamPropertyStartingChannel:
-            rt_write_u32(1, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(1, inSize, outSize, outData);
         case kAudioStreamPropertyLatency:
-            rt_write_u32(0, inSize, outSize, outData, &err);
-            return err;
+            return rt_write_u32(0, inSize, outSize, outData);
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat: {
             if (inSize < sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
-            pthread_mutex_lock(&gState.stateMutex);
-            Float64 rate = gState.sampleRate;
-            pthread_mutex_unlock(&gState.stateMutex);
+            Float64 rate = atomic_load_explicit(&gState.sampleRate, memory_order_relaxed);
             *((AudioStreamBasicDescription*)outData) = rt_make_asbd(rate);
             *outSize = sizeof(AudioStreamBasicDescription);
             return kAudioHardwareNoError;
@@ -1011,6 +934,7 @@ static Boolean rt_HasProperty(
     const AudioObjectPropertyAddress* inAddress
 ) {
     (void)inDriver; (void)inClientProcessID;
+    if (inAddress == NULL) return false;
     switch (inObjectID) {
         case kObjectID_PlugIn:       return rt_PlugIn_HasProperty(inAddress);
         case kObjectID_Box:          return rt_Box_HasProperty(inAddress);
@@ -1031,6 +955,7 @@ static OSStatus rt_IsPropertySettable(
     Boolean* outIsSettable
 ) {
     (void)inDriver; (void)inClientProcessID;
+    if (outIsSettable == NULL || inAddress == NULL) return kAudioHardwareIllegalOperationError;
     *outIsSettable = false;
     if (inObjectID == kObjectID_Box && inAddress->mSelector == kAudioBoxPropertyAcquired) {
         *outIsSettable = true;
@@ -1062,6 +987,7 @@ static OSStatus rt_GetPropertyDataSize(
     UInt32* outDataSize
 ) {
     (void)inDriver; (void)inClientProcessID;
+    if (inAddress == NULL || outDataSize == NULL) return kAudioHardwareIllegalOperationError;
     switch (inObjectID) {
         case kObjectID_PlugIn:
             return rt_PlugIn_GetPropertyDataSize(inAddress, inQualifierDataSize, inQualifierData, outDataSize);
@@ -1104,7 +1030,9 @@ static OSStatus rt_GetPropertyData(
     void* outData
 ) {
     (void)inDriver; (void)inClientProcessID;
-    OSStatus err = kAudioHardwareUnknownPropertyError;
+    if (inAddress == NULL || outDataSize == NULL || (inDataSize > 0 && outData == NULL)) {
+        return kAudioHardwareIllegalOperationError;
+    }
     switch (inObjectID) {
         case kObjectID_PlugIn:
             return rt_PlugIn_GetPropertyData(inAddress, inQualifierDataSize, inQualifierData, inDataSize, outDataSize, outData);
@@ -1118,33 +1046,22 @@ static OSStatus rt_GetPropertyData(
         case kObjectID_Volume_Input:
             switch (inAddress->mSelector) {
                 case kAudioObjectPropertyBaseClass:
-                    rt_write_u32(kAudioLevelControlClassID, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioLevelControlClassID, inDataSize, outDataSize, outData);
                 case kAudioObjectPropertyClass:
-                    rt_write_u32(kAudioVolumeControlClassID, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioVolumeControlClassID, inDataSize, outDataSize, outData);
                 case kAudioObjectPropertyOwner:
-                    rt_write_u32(kObjectID_Device, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kObjectID_Device, inDataSize, outDataSize, outData);
                 case kAudioControlPropertyScope:
-                    rt_write_u32(kAudioObjectPropertyScopeInput, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioObjectPropertyScopeInput, inDataSize, outDataSize, outData);
                 case kAudioControlPropertyElement:
-                    rt_write_u32(kAudioObjectPropertyElementMain, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioObjectPropertyElementMain, inDataSize, outDataSize, outData);
                 case kAudioLevelControlPropertyScalarValue: {
-                    pthread_mutex_lock(&gState.stateMutex);
-                    Float32 val = gState.inputVolumeScalar;
-                    pthread_mutex_unlock(&gState.stateMutex);
-                    rt_write_f32(val, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    Float32 val = atomic_load_explicit(&gState.inputVolumeScalar, memory_order_relaxed);
+                    return rt_write_f32(val, inDataSize, outDataSize, outData);
                 }
                 case kAudioLevelControlPropertyDecibelValue: {
-                    pthread_mutex_lock(&gState.stateMutex);
-                    Float32 val = rt_scalar_to_db(gState.inputVolumeScalar);
-                    pthread_mutex_unlock(&gState.stateMutex);
-                    rt_write_f32(val, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    Float32 val = rt_scalar_to_db(atomic_load_explicit(&gState.inputVolumeScalar, memory_order_relaxed));
+                    return rt_write_f32(val, inDataSize, outDataSize, outData);
                 }
                 case kAudioLevelControlPropertyDecibelRange: {
                     if (inDataSize < sizeof(AudioValueRange)) return kAudioHardwareBadPropertySizeError;
@@ -1157,14 +1074,12 @@ static OSStatus rt_GetPropertyData(
                 case kAudioLevelControlPropertyConvertScalarToDecibels: {
                     if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
                     Float32 s = *((Float32*)outData);
-                    rt_write_f32(rt_scalar_to_db(s), inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_f32(rt_scalar_to_db(s), inDataSize, outDataSize, outData);
                 }
                 case kAudioLevelControlPropertyConvertDecibelsToScalar: {
                     if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
                     Float32 db = *((Float32*)outData);
-                    rt_write_f32(rt_db_to_scalar(db), inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_f32(rt_db_to_scalar(db), inDataSize, outDataSize, outData);
                 }
                 default:
                     return kAudioHardwareUnknownPropertyError;
@@ -1172,26 +1087,18 @@ static OSStatus rt_GetPropertyData(
         case kObjectID_Mute_Input:
             switch (inAddress->mSelector) {
                 case kAudioObjectPropertyBaseClass:
-                    rt_write_u32(kAudioBooleanControlClassID, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioBooleanControlClassID, inDataSize, outDataSize, outData);
                 case kAudioObjectPropertyClass:
-                    rt_write_u32(kAudioMuteControlClassID, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioMuteControlClassID, inDataSize, outDataSize, outData);
                 case kAudioObjectPropertyOwner:
-                    rt_write_u32(kObjectID_Device, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kObjectID_Device, inDataSize, outDataSize, outData);
                 case kAudioControlPropertyScope:
-                    rt_write_u32(kAudioObjectPropertyScopeInput, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioObjectPropertyScopeInput, inDataSize, outDataSize, outData);
                 case kAudioControlPropertyElement:
-                    rt_write_u32(kAudioObjectPropertyElementMain, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    return rt_write_u32(kAudioObjectPropertyElementMain, inDataSize, outDataSize, outData);
                 case kAudioBooleanControlPropertyValue: {
-                    pthread_mutex_lock(&gState.stateMutex);
-                    UInt32 muted = gState.inputMuted ? 1 : 0;
-                    pthread_mutex_unlock(&gState.stateMutex);
-                    rt_write_u32(muted, inDataSize, outDataSize, outData, &err);
-                    return err;
+                    UInt32 muted = atomic_load_explicit(&gState.inputMuted, memory_order_relaxed) ? 1 : 0;
+                    return rt_write_u32(muted, inDataSize, outDataSize, outData);
                 }
                 default:
                     return kAudioHardwareUnknownPropertyError;
@@ -1229,7 +1136,7 @@ static OSStatus rt_SetPropertyData(
         AudioServerPlugInHostRef host = NULL;
         bool changed = false;
         pthread_mutex_lock(&gState.stateMutex);
-        if (newRate != gState.sampleRate) {
+        if (newRate != atomic_load_explicit(&gState.sampleRate, memory_order_relaxed)) {
             host = gState.host;
             changed = true;
         }
@@ -1260,7 +1167,7 @@ static OSStatus rt_SetPropertyData(
             AudioServerPlugInHostRef host = NULL;
             bool changed = false;
             pthread_mutex_lock(&gState.stateMutex);
-            if (asbd->mSampleRate != gState.sampleRate) {
+            if (asbd->mSampleRate != atomic_load_explicit(&gState.sampleRate, memory_order_relaxed)) {
                 host = gState.host;
                 changed = true;
             }
@@ -1278,18 +1185,43 @@ static OSStatus rt_SetPropertyData(
         Float32 scalar = (inAddress->mSelector == kAudioLevelControlPropertyDecibelValue)
             ? rt_db_to_scalar(val)
             : (val < 0.0f ? 0.0f : (val > 1.0f ? 1.0f : val));
+        AudioServerPlugInHostRef host = NULL;
+        bool changed = false;
         pthread_mutex_lock(&gState.stateMutex);
-        gState.inputVolumeScalar = scalar;
+        if (atomic_load_explicit(&gState.inputVolumeScalar, memory_order_relaxed) != scalar) {
+            atomic_store_explicit(&gState.inputVolumeScalar, scalar, memory_order_relaxed);
+            host = gState.host;
+            changed = true;
+        }
         pthread_mutex_unlock(&gState.stateMutex);
+        if (changed && host != NULL) {
+            AudioObjectPropertyAddress addrs[2] = {
+                { kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+                { kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+            };
+            host->PropertiesChanged(host, kObjectID_Volume_Input, 2, addrs);
+        }
         return kAudioHardwareNoError;
     }
 
     if (inObjectID == kObjectID_Mute_Input && inAddress->mSelector == kAudioBooleanControlPropertyValue) {
         if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
         bool muted = (*((const UInt32*)inData)) != 0;
+        AudioServerPlugInHostRef host = NULL;
+        bool changed = false;
         pthread_mutex_lock(&gState.stateMutex);
-        gState.inputMuted = muted;
+        if (atomic_load_explicit(&gState.inputMuted, memory_order_relaxed) != muted) {
+            atomic_store_explicit(&gState.inputMuted, muted, memory_order_relaxed);
+            host = gState.host;
+            changed = true;
+        }
         pthread_mutex_unlock(&gState.stateMutex);
+        if (changed && host != NULL) {
+            AudioObjectPropertyAddress addr = {
+                kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+            };
+            host->PropertiesChanged(host, kObjectID_Mute_Input, 1, &addr);
+        }
         return kAudioHardwareNoError;
     }
 
@@ -1305,11 +1237,9 @@ static OSStatus rt_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
     if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gState.stateMutex);
     if (gState.ioClientCount == 0) {
-        gState.anchorHostTime = mach_absolute_time();
-        gState.anchorSampleTime = 0.0;
-        gState.timestampSeed += 1;
+        atomic_store_explicit(&gState.anchorHostTime, mach_absolute_time(), memory_order_relaxed);
+        atomic_fetch_add_explicit(&gState.timestampSeed, 1, memory_order_relaxed);
         memset(gState.ringBuffer, 0, sizeof(gState.ringBuffer));
-        atomic_store_explicit(&gState.lastWriteSampleTime, 0, memory_order_release);
         atomic_store_explicit(&gState.lastWriteHostTime, 0, memory_order_release);
     }
     gState.ioClientCount += 1;
@@ -1322,6 +1252,9 @@ static OSStatus rt_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inD
     if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gState.stateMutex);
     if (gState.ioClientCount > 0) gState.ioClientCount -= 1;
+    if (gState.ioClientCount == 0) {
+        atomic_store_explicit(&gState.lastWriteHostTime, 0, memory_order_release);
+    }
     pthread_mutex_unlock(&gState.stateMutex);
     return kAudioHardwareNoError;
 }
@@ -1338,15 +1271,17 @@ static OSStatus rt_GetZeroTimeStamp(
     if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
     UInt64 now = mach_absolute_time();
-    Float64 ticksPerCycle = (Float64)kClockPeriodFrames * gState.hostTicksPerFrame;
+    Float64 ticksPerFrame = atomic_load_explicit(&gState.hostTicksPerFrame, memory_order_relaxed);
+    UInt64 anchor = atomic_load_explicit(&gState.anchorHostTime, memory_order_relaxed);
+    Float64 ticksPerCycle = (Float64)kClockPeriodFrames * ticksPerFrame;
     if (ticksPerCycle <= 0.0) ticksPerCycle = 1.0;
 
-    Float64 elapsedTicks = (Float64)(now >= gState.anchorHostTime ? (now - gState.anchorHostTime) : 0);
+    Float64 elapsedTicks = (Float64)(now >= anchor ? (now - anchor) : 0);
     UInt64 cycle = (UInt64)(elapsedTicks / ticksPerCycle);
 
     *outSampleTime = (Float64)(cycle * (UInt64)kClockPeriodFrames);
-    *outHostTime = gState.anchorHostTime + (UInt64)((Float64)cycle * ticksPerCycle);
-    *outSeed = gState.timestampSeed;
+    *outHostTime = anchor + (UInt64)((Float64)cycle * ticksPerCycle);
+    *outSeed = atomic_load_explicit(&gState.timestampSeed, memory_order_relaxed);
     return kAudioHardwareNoError;
 }
 
@@ -1414,20 +1349,22 @@ static OSStatus rt_DoIOOperation(
             gState.ringBuffer[idx]     = samples[f * kNumChannels];
             gState.ringBuffer[idx + 1] = samples[f * kNumChannels + 1];
         }
-        atomic_store_explicit(&gState.lastWriteSampleTime, sampleTime + inIOBufferFrameSize, memory_order_release);
         atomic_store_explicit(&gState.lastWriteHostTime, mach_absolute_time(), memory_order_release);
     } else if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
         UInt64 lastWriteTime = atomic_load_explicit(&gState.lastWriteHostTime, memory_order_acquire);
+        Float64 ticksPerFrame = atomic_load_explicit(&gState.hostTicksPerFrame, memory_order_relaxed);
+        Float64 rate = atomic_load_explicit(&gState.sampleRate, memory_order_relaxed);
         UInt64 now = mach_absolute_time();
         bool stale = (lastWriteTime == 0);
-        if (!stale && gState.hostTicksPerFrame > 0.0) {
-            Float64 maxAgeTicks = gState.hostTicksPerFrame * gState.sampleRate * 0.5;
+        if (!stale && ticksPerFrame > 0.0) {
+            Float64 maxAgeTicks = ticksPerFrame * rate * 0.5;
             if ((Float64)(now > lastWriteTime ? (now - lastWriteTime) : 0) > maxAgeTicks) {
                 stale = true;
             }
         }
 
-        Float32 gain = gState.inputMuted ? 0.0f : gState.inputVolumeScalar;
+        bool muted = atomic_load_explicit(&gState.inputMuted, memory_order_relaxed);
+        Float32 gain = muted ? 0.0f : atomic_load_explicit(&gState.inputVolumeScalar, memory_order_relaxed);
         if (stale || gain == 0.0f) {
             memset(samples, 0, inIOBufferFrameSize * kNumChannels * sizeof(Float32));
         } else {
@@ -1498,13 +1435,16 @@ void* RemoteTalkMic_Create(CFAllocatorRef inAllocator, CFUUIDRef inRequestedType
         gState.vtable = &gVTable;
         atomic_init(&gState.refCount, 1);
         pthread_mutex_init(&gState.stateMutex, NULL);
-        gState.sampleRate = kDefaultSampleRate;
+        atomic_init(&gState.sampleRate, kDefaultSampleRate);
         gState.boxAcquired = true;
-        gState.inputVolumeScalar = 1.0f;
-        gState.inputMuted = false;
+        atomic_init(&gState.inputVolumeScalar, 1.0f);
+        atomic_init(&gState.inputMuted, false);
         gState.streamActiveInput = true;
         gState.streamActiveOutput = true;
-        gState.timestampSeed = 1;
+        atomic_init(&gState.anchorHostTime, 0);
+        atomic_init(&gState.timestampSeed, 1);
+        atomic_init(&gState.lastWriteHostTime, 0);
+        atomic_init(&gState.hostTicksPerFrame, 0.0);
         mach_timebase_info(&gState.timebase);
         rt_update_ticks_per_frame();
         gDriverRef = &gState.vtable;

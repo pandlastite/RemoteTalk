@@ -34,7 +34,6 @@ swiftc -O \
     -framework SwiftUI \
     -framework CoreBluetooth \
     -framework CoreAudio \
-    -framework AudioToolbox \
     "$ROOT/KeyBridge.swift" \
     "$ROOT/WeTypeVoiceDetector.swift" \
     "$ROOT/ATVVRemoteClient.swift" \

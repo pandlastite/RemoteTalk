@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: SettingsWindowController?
     private var permissionTimer: Timer?
     private var captureTimer: Timer?
-    private var activeCapture: CaptureKind?
+    private var wasCapturing = false
     private var lastPermissionState: (accessibility: Bool, inputMonitoring: Bool)?
 
     override init() {
@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
         captureTimer?.invalidate()
+        settingsModel.pasteRelay.cancelAndRestoreFocus()
         settingsModel.stopRemoteMic()
         bridge.onStateChange = nil
         bridge.stop()
@@ -71,6 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(model: settingsModel)
         }
+        settingsModel.refreshAudioDevices()
+        settingsModel.refreshVoiceConfiguration(silent: true)
         settingsModel.refresh()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.showWindow(nil)
@@ -116,11 +119,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshAll() {
-        let wasCapturing = activeCapture != nil
         let isCapturing = bridge.isCapturing
 
         if isCapturing && !wasCapturing {
-            activeCapture = bridge.capturingKind
+            wasCapturing = true
             statusItem?.button?.title = "录入中"
             captureTimer?.invalidate()
             captureTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
@@ -129,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.bridge.cancelCapture()
             }
         } else if !isCapturing && wasCapturing {
-            activeCapture = nil
+            wasCapturing = false
             captureTimer?.invalidate()
             captureTimer = nil
             statusItem?.button?.title = "遥控"

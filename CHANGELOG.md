@@ -1,5 +1,21 @@
 # 更新日志
 
+## v1.4.6
+
+- **代码精简与清理**：移除 `ATVVRemoteClient`、`VirtualAudioRouter`、`RemotePasteRelay`、`KeyBridge`、`SettingsUI`、`WeTypeVoiceDetector`、`RemoteTalkMic.c` 中未使用的属性、方法、状态与重复视图组件（如 `RemoteSideControl`、`levelDecayTimer`、`AudioToolbox` 链接等），并更新 `Driver/Info.plist` 至 `1.0.2`。
+- **修复线程安全与实时音频并发问题**：`FloatRingBuffer` 改为使用堆分配的 `os_unfair_lock`（IO 回调采用非阻塞 `trylock`）并修复超大容量写入溢出；`RemoteTalkMic.c` 对实时线程共享状态（采样率、时钟锚点、增益、静音与时间戳）改为 `_Atomic`，在停止 IO / 切换采样率时清空陈旧时间戳，并补齐空指针保护与音量/静音属性变更通知。
+- **修复 BLE 断连与按键卡死 Bug**：`ATVVRemoteClient` 跟踪 `voiceButtonHeld` 并校验外设实例身份，避免重连竞态、重复触发或断连后快捷键卡住；订阅 ATVV 通知失败时正确更新为不可用状态。
+- **修复 UI 性能与远程粘贴 Bug**：设置界面缓存遥控器图片与图标、缓存 `RemoteTalk Mic` 设备描述符（避免每次电平刷新触发 CoreAudio IPC 与磁盘读取）；正确展示 ATVV 错误信息；修复手动停测与关闭遥控器麦时的定时器清理；`sendPasteCommand()` 补全左 Command 修饰键事件以提升远程桌面自动粘贴可靠性；`RemotePasteRelay` 增加 60 秒失联超时保护。
+- **修复按键录入与 HID 释放 Bug**：阻止录入前已按住修饰键松开时误触发空组合录入；移除 `hidDeviceRemoved` 与 `stopHIDMonitoring` 的重复释放调用；`HeldAction.button` 改为可选值，测试动作结束时统一走释放回调。
+
+## v1.4.5
+
+- 修复重启电脑或 App 异常退出后系统默认输入设备可能停留在 `RemoteTalk Mic`（静音）导致所有软件本地麦克风无声音的问题：改为持久化原默认输入设备 UID，并在启动时自动检测和恢复为原麦克风（或 Mac 内置麦克风）。
+
+## v1.4.4
+
+- 修复录入快捷键时方向键（如 `Command + ←`）或部分外接键盘被 macOS 自动附加多余 `Fn` 修饰位的问题：现在仅在物理 `Fn` 键（`keyCode 63`）确实被按下时才记录 `Fn`。
+
 ## v1.4.3
 
 - **远程桌面语音中转浮窗**：新增 `RemotePasteRelay`，修复在 Microsoft Remote Desktop Beta、向日葵、ToDesk、Parsec、RustDesk、屏幕共享等远程桌面窗口前台时，本机微信输入法无对话框无法将语音转为可粘贴文本的问题。按住语音键会自动弹出极简原生输入框接住落字，松开后自动写入系统剪贴板（配合 RDP 剪贴板共享直接可用），并支持可选自动发送 `Cmd+V` 粘贴。

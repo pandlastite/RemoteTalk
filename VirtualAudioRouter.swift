@@ -1,18 +1,15 @@
-import AudioToolbox
 import CoreAudio
 import Foundation
+import os
 
-struct AudioDeviceDescriptor: Identifiable, Equatable, Hashable {
+struct AudioDeviceDescriptor: Equatable {
     let deviceID: AudioDeviceID
     let uid: String
     let name: String
-    let manufacturer: String
     let inputChannels: Int
     let outputChannels: Int
     let transportType: UInt32
     let sampleRate: Double
-
-    var id: String { uid }
 
     var isRemoteTalkMic: Bool {
         uid == VirtualAudioRouter.preferredDriverUID
@@ -23,11 +20,12 @@ struct AudioDeviceDescriptor: Identifiable, Equatable, Hashable {
     }
 }
 
-/// Lock-free SPSC ring buffer for Float32 mono audio pushed from Main Thread and consumed in CoreAudio IOProc.
+/// Real-time-safe SPSC ring buffer for Float32 mono audio pushed from Main Thread and consumed in CoreAudio IOProc.
 private final class FloatRingBuffer {
     private let capacity: Int
     private let mask: Int
     private let storage: UnsafeMutablePointer<Float>
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
     private var writeIndex: Int = 0
     private var readIndex: Int = 0
 
@@ -37,54 +35,62 @@ private final class FloatRingBuffer {
         mask = capacityPowerOfTwo - 1
         storage = .allocate(capacity: capacityPowerOfTwo)
         storage.initialize(repeating: 0, count: capacityPowerOfTwo)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
     }
 
     deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
         storage.deinitialize(count: capacity)
         storage.deallocate()
     }
 
     func reset() {
-        OSMemoryBarrier()
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         readIndex = writeIndex
-        OSMemoryBarrier()
     }
 
     func write(_ samples: [Float]) {
-        let count = samples.count
-        guard count > 0 else { return }
+        guard !samples.isEmpty else { return }
+        let slice = samples.count > capacity ? Array(samples.suffix(capacity)) : samples
+        let count = slice.count
+
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+
         var w = writeIndex
-        let r = readIndex
-        let freeSpace = capacity - (w - r)
+        let freeSpace = capacity - (w - readIndex)
         if count > freeSpace {
-            // Drop oldest samples on overflow rather than stalling the main thread
+            // Drop oldest samples on overflow rather than stalling the main thread.
             readIndex = w - (capacity - count)
         }
-        for s in samples {
+        for s in slice {
             storage[w & mask] = s
             w &+= 1
         }
-        OSMemoryBarrier()
         writeIndex = w
     }
 
     func read(into outBuffer: UnsafeMutablePointer<Float>, count: Int) -> Int {
-        OSMemoryBarrier()
-        let w = writeIndex
-        var r = readIndex
-        let available = w - r
+        // Non-blocking try-lock keeps CoreAudio's real-time IO thread free from priority inversion.
+        guard os_unfair_lock_trylock(lock) else { return 0 }
+        defer { os_unfair_lock_unlock(lock) }
+
+        let available = writeIndex - readIndex
         let toRead = min(available, count)
+        var r = readIndex
         for i in 0..<toRead {
             outBuffer[i] = storage[r & mask]
             r &+= 1
         }
-        OSMemoryBarrier()
         readIndex = r
         return toRead
     }
 }
 
-/// Routes decoded ATVV mono Float32 PCM audio into a virtual CoreAudio device (preferring RemoteTalk Mic).
+/// Routes decoded ATVV mono Float32 PCM audio into RemoteTalk Mic.
 final class VirtualAudioRouter {
     static let preferredDriverUID = "com.hungerg.remotetalk.mic.v1"
     static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/RemoteTalkMic.driver"
@@ -92,7 +98,6 @@ final class VirtualAudioRouter {
     private let ringBuffer = FloatRingBuffer(capacityPowerOfTwo: 65536)
     private var activeDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private var activeOutputChannels: Int = 2
     private var activeSampleRate: Double = 48000.0
     private var isIOStarted = false
 
@@ -101,22 +106,18 @@ final class VirtualAudioRouter {
 
     private var savedDefaultInputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var didSwitchDefaultInput = false
+    private static let savedDefaultInputUIDKey = "remoteMicSavedDefaultInputUID"
     private let scratchBuffer: UnsafeMutablePointer<Float>
     private let scratchCapacity = 8192
 
     var autoSwitchDefaultInput = true
-    private(set) var targetDeviceUID: String?
 
     var isDriverInstalledOnDisk: Bool {
         FileManager.default.fileExists(atPath: Self.installedDriverPath)
     }
 
-    var availableLoopbackDevices: [AudioDeviceDescriptor] {
-        Self.allAudioDevices().filter { $0.canLoopback && $0.isRemoteTalkMic }
-    }
-
     var activeDevice: AudioDeviceDescriptor? {
-        availableLoopbackDevices.first
+        Self.allAudioDevices().first { $0.canLoopback && $0.isRemoteTalkMic }
     }
 
     init() {
@@ -128,14 +129,6 @@ final class VirtualAudioRouter {
         stopStream()
         scratchBuffer.deinitialize(count: scratchCapacity)
         scratchBuffer.deallocate()
-    }
-
-    func selectDevice(uid: String?) {
-        let changed = (targetDeviceUID != uid)
-        targetDeviceUID = uid
-        if changed && isIOStarted {
-            stopStream()
-        }
     }
 
     func startStream() -> Bool {
@@ -150,7 +143,6 @@ final class VirtualAudioRouter {
         resamplePhase = 0
         lastInputSample = 0
         activeDeviceID = target.deviceID
-        activeOutputChannels = max(1, target.outputChannels)
         activeSampleRate = target.sampleRate > 0 ? target.sampleRate : 48000.0
 
         var procID: AudioDeviceIOProcID?
@@ -215,7 +207,7 @@ final class VirtualAudioRouter {
         let count = samples.count
         var pos = resamplePhase
         while pos < Double(count) {
-            let idx = Int(pos)
+            let idx = min(Int(pos), count - 1)
             let frac = Float(pos - Double(idx))
             let s0 = idx == 0 ? lastInputSample : samples[idx - 1]
             let s1 = samples[idx]
@@ -272,11 +264,25 @@ final class VirtualAudioRouter {
 
     // MARK: - Default Input Switching
 
+    /// If macOS rebooted or RemoteTalk exited while RemoteTalk Mic was temporarily selected as default input,
+    /// restore the saved original microphone (or fall back to the built-in microphone).
+    func recoverDefaultInputIfStuck() {
+        guard autoSwitchDefaultInput, !isIOStarted else { return }
+        let currentID = Self.defaultInputDeviceID()
+        let currentUID = Self.stringProperty(currentID, selector: kAudioDevicePropertyDeviceUID)
+        guard currentUID == Self.preferredDriverUID else { return }
+        restoreToSavedOrBuiltInInput()
+    }
+
     private func switchSystemDefaultInput(to deviceID: AudioDeviceID) {
         let current = Self.defaultInputDeviceID()
         guard current != deviceID else { return }
         if !didSwitchDefaultInput {
             savedDefaultInputDeviceID = current
+            if let uid = Self.stringProperty(current, selector: kAudioDevicePropertyDeviceUID),
+               uid != Self.preferredDriverUID {
+                UserDefaults.standard.set(uid, forKey: Self.savedDefaultInputUIDKey)
+            }
         }
         if Self.setDefaultInputDeviceID(deviceID) {
             didSwitchDefaultInput = true
@@ -286,8 +292,23 @@ final class VirtualAudioRouter {
     private func restoreSystemDefaultInput() {
         guard didSwitchDefaultInput else { return }
         didSwitchDefaultInput = false
-        if savedDefaultInputDeviceID != kAudioObjectUnknown {
-            _ = Self.setDefaultInputDeviceID(savedDefaultInputDeviceID)
+        restoreToSavedOrBuiltInInput()
+    }
+
+    private func restoreToSavedOrBuiltInInput() {
+        let devices = Self.allAudioDevices()
+        let savedUID = UserDefaults.standard.string(forKey: Self.savedDefaultInputUIDKey)
+
+        if savedDefaultInputDeviceID != kAudioObjectUnknown,
+           let match = devices.first(where: { $0.deviceID == savedDefaultInputDeviceID && $0.inputChannels > 0 && !$0.isRemoteTalkMic }) {
+            _ = Self.setDefaultInputDeviceID(match.deviceID)
+        } else if let savedUID,
+                  let match = devices.first(where: { $0.uid == savedUID && $0.inputChannels > 0 && !$0.isRemoteTalkMic }) {
+            _ = Self.setDefaultInputDeviceID(match.deviceID)
+        } else if let builtIn = devices.first(where: { $0.uid == "BuiltInMicrophoneDevice" && $0.inputChannels > 0 }) {
+            _ = Self.setDefaultInputDeviceID(builtIn.deviceID)
+        } else if let fallback = devices.first(where: { $0.transportType == kAudioDeviceTransportTypeBuiltIn && $0.inputChannels > 0 }) {
+            _ = Self.setDefaultInputDeviceID(fallback.deviceID)
         }
         savedDefaultInputDeviceID = kAudioObjectUnknown
     }
@@ -348,7 +369,6 @@ final class VirtualAudioRouter {
                   let name = stringProperty(id, selector: kAudioObjectPropertyName) else {
                 return nil
             }
-            let manufacturer = stringProperty(id, selector: kAudioObjectPropertyManufacturer) ?? ""
             let transport = uint32Property(id, selector: kAudioDevicePropertyTransportType) ?? 0
             let sampleRate = doubleProperty(id, selector: kAudioDevicePropertyNominalSampleRate) ?? 48000.0
             let inCh = channelCount(id, scope: kAudioDevicePropertyScopeInput)
@@ -357,7 +377,6 @@ final class VirtualAudioRouter {
                 deviceID: id,
                 uid: uid,
                 name: name,
-                manufacturer: manufacturer,
                 inputChannels: inCh,
                 outputChannels: outCh,
                 transportType: transport,

@@ -116,7 +116,7 @@ enum ATVVConnectionState: Equatable {
     case searching
     case connecting
     case discovering
-    case ready(version: String, sampleRate: Int, frameSize: Int)
+    case ready(version: String, sampleRate: Int)
     case streaming(sampleRate: Int)
     case unavailable(reason: String)
 
@@ -128,7 +128,7 @@ enum ATVVConnectionState: Equatable {
         case .searching: return "正在查找 ATVV 语音服务…"
         case .connecting: return "正在连接遥控器 BLE…"
         case .discovering: return "正在协商 ATVV 协议…"
-        case .ready(let ver, let sr, _): return "就绪 · ATVV \(ver) · \(sr / 1000)kHz"
+        case .ready(let ver, let sr): return "就绪 · ATVV \(ver) · \(sr / 1000)kHz"
         case .streaming(let sr): return "正在收音 · \(sr / 1000)kHz ADPCM"
         case .unavailable(let reason): return reason
         }
@@ -150,8 +150,6 @@ enum ATVVConnectionState: Equatable {
 private struct ATVVCapabilities {
     let majorVersion: UInt8
     let minorVersion: UInt8
-    let codecs: UInt8
-    let interactionModel: UInt8
     let frameSize: Int
     let selectedCodec: UInt8   // 0x01 = 8kHz, 0x02 = 16kHz
     let sampleRate: Int
@@ -181,9 +179,9 @@ final class ATVVRemoteClient: NSObject {
     private var v04FrameBuffer = Data()
     private var isStreamingAudio = false
     private var manualSessionActive = false
+    private var voiceButtonHeld = false
     private var didSubscribeAudio = false
     private var didSubscribeControl = false
-    private var levelDecayTimer: Timer?
 
     var enabled = true {
         didSet {
@@ -206,7 +204,6 @@ final class ATVVRemoteClient: NSObject {
         }
     }
 
-    private(set) var peripheralName: String?
     private(set) var audioLevel: Float = 0
     private(set) var lastError: String?
 
@@ -217,10 +214,6 @@ final class ATVVRemoteClient: NSObject {
     var onVoiceButtonReleased: (() -> Void)?
     var onStreamStarted: ((Int) -> Void)?
     var onStreamStopped: (() -> Void)?
-
-    override init() {
-        super.init()
-    }
 
     deinit {
         stop()
@@ -254,10 +247,10 @@ final class ATVVRemoteClient: NSObject {
     func stop() {
         discoveryTimer?.invalidate()
         discoveryTimer = nil
-        levelDecayTimer?.invalidate()
-        levelDecayTimer = nil
         capsFallbackWorkItem?.cancel()
         capsFallbackWorkItem = nil
+        let shouldReleaseButton = voiceButtonHeld
+        voiceButtonHeld = false
         if isStreamingAudio {
             sendMicClose()
         }
@@ -266,6 +259,9 @@ final class ATVVRemoteClient: NSObject {
         central = nil
         setAudioLevel(0)
         state = .disabled
+        if shouldReleaseButton {
+            onVoiceButtonReleased?()
+        }
     }
 
     /// Manually open the remote microphone (e.g. triggered by a mapped button or Test button).
@@ -297,10 +293,12 @@ final class ATVVRemoteClient: NSObject {
         case .unauthorized:
             discoveryTimer?.invalidate()
             discoveryTimer = nil
+            central.stopScan()
             state = .unauthorized
         case .poweredOff:
             discoveryTimer?.invalidate()
             discoveryTimer = nil
+            central.stopScan()
             disconnectPeripheral()
             state = .bluetoothOff
         case .unsupported:
@@ -363,7 +361,6 @@ final class ATVVRemoteClient: NSObject {
         guard let central else { return }
         central.stopScan()
         peripheral = target
-        peripheralName = target.name
         target.delegate = self
         didSubscribeAudio = false
         didSubscribeControl = false
@@ -451,14 +448,17 @@ final class ATVVRemoteClient: NSObject {
         case .capsResp:
             parseCapabilities(data)
         case .startSearch:
-            onVoiceButtonPressed?()
+            if !voiceButtonHeld {
+                voiceButtonHeld = true
+                onVoiceButtonPressed?()
+            }
             if enabled, let peripheral, let txChar {
                 sendMicOpen(peripheral: peripheral, characteristic: txChar)
             }
         case .audioStart:
             startAudioStream()
         case .audioStop:
-            let wasButtonSession = !manualSessionActive
+            let wasButtonSession = voiceButtonHeld || !manualSessionActive
             manualSessionActive = false
             finishAudioStream(notifyButtonRelease: wasButtonSession)
         case .audioSync:
@@ -467,7 +467,7 @@ final class ATVVRemoteClient: NSObject {
             let code = data.count >= 3 ? (UInt16(data[1]) << 8 | UInt16(data[2])) : UInt16(data.dropFirst().first ?? 0)
             lastError = String(format: "遥控器拒绝打开麦克风 (错误码 0x%04X)", code)
             manualSessionActive = false
-            finishAudioStream(notifyButtonRelease: false)
+            finishAudioStream(notifyButtonRelease: voiceButtonHeld)
         }
     }
 
@@ -481,7 +481,6 @@ final class ATVVRemoteClient: NSObject {
         let major = bytes[1]
         let minor = bytes[2]
         let codecs = bytes[3]
-        let interaction: UInt8 = bytes.count >= 5 ? bytes[4] : 0x03
         let frameSize: Int
         if bytes.count >= 7 {
             let parsed = (Int(bytes[5]) << 8) | Int(bytes[6])
@@ -498,15 +497,13 @@ final class ATVVRemoteClient: NSObject {
         let caps = ATVVCapabilities(
             majorVersion: major,
             minorVersion: minor,
-            codecs: codecs,
-            interactionModel: interaction,
             frameSize: frameSize,
             selectedCodec: selectedCodec,
             sampleRate: sampleRate
         )
         capabilities = caps
         lastError = nil
-        state = .ready(version: caps.versionString, sampleRate: caps.sampleRate, frameSize: caps.frameSize)
+        state = .ready(version: caps.versionString, sampleRate: caps.sampleRate)
     }
 
     private func startAudioStream() {
@@ -525,12 +522,13 @@ final class ATVVRemoteClient: NSObject {
         v04FrameBuffer.removeAll()
         setAudioLevel(0)
         if let caps = capabilities {
-            state = .ready(version: caps.versionString, sampleRate: caps.sampleRate, frameSize: caps.frameSize)
+            state = .ready(version: caps.versionString, sampleRate: caps.sampleRate)
         }
         if wasStreaming {
             onStreamStopped?()
         }
-        if notifyButtonRelease {
+        if notifyButtonRelease && voiceButtonHeld {
+            voiceButtonHeld = false
             onVoiceButtonReleased?()
         }
     }
@@ -620,21 +618,34 @@ extension ATVVRemoteClient: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
         state = .discovering
         peripheral.discoverServices([ATVVUUID.service])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         lastError = error?.localizedDescription
+        let shouldReleaseButton = voiceButtonHeld
+        voiceButtonHeld = false
         disconnectPeripheral()
+        if shouldReleaseButton {
+            onVoiceButtonReleased?()
+        }
         state = .searching
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         let wasStreaming = isStreamingAudio
+        let shouldReleaseButton = voiceButtonHeld
+        voiceButtonHeld = false
         disconnectPeripheral()
         if wasStreaming {
             onStreamStopped?()
+        }
+        if shouldReleaseButton {
+            onVoiceButtonReleased?()
         }
         state = enabled ? .searching : .disabled
     }
@@ -695,6 +706,7 @@ extension ATVVRemoteClient: CBPeripheralDelegate {
     ) {
         if let error {
             lastError = error.localizedDescription
+            state = .unavailable(reason: "订阅 ATVV 通知失败")
             return
         }
         if characteristic.uuid == ATVVUUID.audio {

@@ -14,10 +14,6 @@ struct Hotkey: Codable, Equatable {
     }
 }
 
-enum CaptureKind {
-    case hotkey
-}
-
 enum RemoteActionKind: String, Codable, CaseIterable, Identifiable {
     case passthrough
     case none
@@ -81,7 +77,7 @@ private struct ModifierBinding {
 }
 
 private struct HeldAction {
-    let button: RemoteButton
+    let button: RemoteButton?
     let hotkey: Hotkey
 }
 
@@ -183,9 +179,10 @@ final class KeyBridge: NSObject {
     private var activeRemoteButtons = Set<RemoteButton>()
     private var suppressedNativeKeys = Set<Int64>()
     private var suppressedSystemKeys = Set<Int32>()
-    private var captureKind: CaptureKind?
+    private(set) var isCapturing = false
     private var captureModifierKeyCode: Int64?
     private var captureModifierFlags: UInt64 = 0
+    private var captureFnKeyPressed = false
     private var heldAction: HeldAction?
     private var injectedModifiers: [ModifierBinding] = []
     private var injectedPrimaryModifier = false
@@ -198,6 +195,7 @@ final class KeyBridge: NSObject {
     var onHoldActionBegin: ((RemoteButton, Hotkey, @escaping () -> Void) -> Bool)?
     var onHoldActionEnd: ((RemoteButton) -> Void)?
     private var delayedActionWorkItem: DispatchWorkItem?
+    private var testActionWorkItem: DispatchWorkItem?
 
     var mappingEnabled: Bool {
         get { UserDefaults.standard.object(forKey: enabledKeyName) as? Bool ?? true }
@@ -213,15 +211,10 @@ final class KeyBridge: NSObject {
         }
     }
 
-    var mappings: [RemoteButton: RemoteAction] { actions }
-
     var configuredMappingCount: Int {
         actions.values.reduce(0) { $0 + ($1.kind == .passthrough ? 0 : 1) }
     }
 
-    var isCapturing: Bool { captureKind != nil }
-    var isCapturingHotkey: Bool { captureKind == .hotkey }
-    var capturingKind: CaptureKind? { captureKind }
     var isRunning: Bool { eventTap != nil }
     var hidConnected: Bool { !hidDevices.isEmpty }
     var hidExclusive: Bool { hidSeized }
@@ -294,10 +287,10 @@ final class KeyBridge: NSObject {
         onStateChange?()
     }
 
-    func beginCapture(_ kind: CaptureKind) {
-        resetHeldAction()
+    func beginCapture() {
+        endHeldAction()
         clearCaptureState()
-        captureKind = kind
+        isCapturing = true
         onStateChange?()
     }
 
@@ -348,11 +341,15 @@ final class KeyBridge: NSObject {
             onError?("请先允许辅助功能，才能发送快捷键。")
             return
         }
-        resetHeldAction()
+        testActionWorkItem?.cancel()
+        endHeldAction()
         beginAction(hotkey, button: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        let work = DispatchWorkItem { [weak self] in
+            self?.testActionWorkItem = nil
             self?.endHeldAction()
         }
+        testActionWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
     func testAction(_ button: RemoteButton) {
@@ -360,13 +357,17 @@ final class KeyBridge: NSObject {
             onError?("请先允许辅助功能，才能测试动作。")
             return
         }
-        resetHeldAction()
+        testActionWorkItem?.cancel()
+        endHeldAction()
         let action = action(for: button)
         performAction(action, button: button, isRelease: false)
         if action.kind == .holdShortcut {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                self?.endHeldAction()
+            let work = DispatchWorkItem { [weak self] in
+                self?.testActionWorkItem = nil
+                self?.performAction(action, button: button, isRelease: true)
             }
+            testActionWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
         } else {
             performAction(action, button: button, isRelease: true)
         }
@@ -378,16 +379,17 @@ final class KeyBridge: NSObject {
         }
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            resetHeldAction()
+            endHeldAction()
             captureModifierKeyCode = nil
             captureModifierFlags = 0
+            captureFnKeyPressed = false
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return event
         }
 
-        if captureKind != nil {
+        if isCapturing {
             return handleCapture(event, type: type)
         }
 
@@ -414,16 +416,24 @@ final class KeyBridge: NSObject {
         let repeatKey = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
         if type == .flagsChanged {
-            let flags = event.flags.rawValue & modifierMask
+            if keyCode == 63 {
+                captureFnKeyPressed = event.flags.contains(.maskSecondaryFn)
+            }
+            var flags = event.flags.rawValue & modifierMask
+            if !captureFnKeyPressed {
+                flags &= ~CGEventFlags.maskSecondaryFn.rawValue
+            }
             if let modifierFlag = Self.modifierFlag(for: keyCode),
                CGEventFlags(rawValue: flags).contains(modifierFlag) {
                 captureModifierKeyCode = keyCode
                 captureModifierFlags = flags
             } else if flags == 0 {
-                finishCapture(Hotkey(
-                    keyCode: captureModifierKeyCode ?? keyCode,
-                    flags: captureModifierFlags
-                ))
+                if let modifierKeyCode = captureModifierKeyCode, captureModifierFlags != 0 {
+                    finishCapture(Hotkey(
+                        keyCode: modifierKeyCode,
+                        flags: captureModifierFlags
+                    ))
+                }
             } else {
                 captureModifierKeyCode = nil
                 captureModifierFlags = flags
@@ -432,22 +442,28 @@ final class KeyBridge: NSObject {
         }
 
         guard type == .keyDown, !repeatKey else { return nil }
-        let flags = event.flags.rawValue & modifierMask
+        var flags = event.flags.rawValue & modifierMask
+        // macOS automatically sets maskSecondaryFn on arrow/nav keys (e.g. Left Arrow),
+        // and some Bluetooth keyboards set it unexpectedly. Only keep Fn if the physical Fn key (63) is held.
+        if !captureFnKeyPressed {
+            flags &= ~CGEventFlags.maskSecondaryFn.rawValue
+        }
         finishCapture(Hotkey(keyCode: keyCode, flags: flags))
         return nil
     }
 
     private func finishCapture(_ hotkey: Hotkey) {
         clearCaptureState()
-        resetHeldAction()
+        endHeldAction()
         onCapture?(hotkey)
         onStateChange?()
     }
 
     private func clearCaptureState() {
-        captureKind = nil
+        isCapturing = false
         captureModifierKeyCode = nil
         captureModifierFlags = 0
+        captureFnKeyPressed = false
     }
 
     private static func modifierFlag(for keyCode: Int64) -> CGEventFlags? {
@@ -584,10 +600,12 @@ final class KeyBridge: NSObject {
             }
             post(.keyDown, keyCode: hotkey.keyCode, flags: flags)
         }
-        heldAction = HeldAction(button: button ?? .ok, hotkey: hotkey)
+        heldAction = HeldAction(button: button, hotkey: hotkey)
     }
 
     private func endHeldAction() {
+        testActionWorkItem?.cancel()
+        testActionWorkItem = nil
         guard let heldAction else { return }
         let hotkey = heldAction.hotkey
         var flags = CGEventSource.flagsState(.combinedSessionState)
@@ -625,10 +643,6 @@ final class KeyBridge: NSObject {
         injectedPrimaryDeviceMask = 0
     }
 
-    private func resetHeldAction() {
-        endHeldAction()
-    }
-
     func scheduleDelayedHoldStart(_ work: @escaping () -> Void, delay: TimeInterval) {
         delayedActionWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -640,16 +654,21 @@ final class KeyBridge: NSObject {
     }
 
     func sendPasteCommand() {
-        let cmdFlags: CGEventFlags = [.maskCommand]
+        let leftCmdMask = Self.deviceModifierMask(for: 55)
+        let cmdFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | leftCmdMask)
         let vKeyCode: Int64 = 9 // 'V'
+        post(.flagsChanged, keyCode: 55, flags: cmdFlags)
         post(.keyDown, keyCode: vKeyCode, flags: cmdFlags)
         post(.keyUp, keyCode: vKeyCode, flags: cmdFlags)
+        post(.flagsChanged, keyCode: 55, flags: [])
     }
 
     private func resetAllActions() {
         delayedActionWorkItem?.cancel()
         delayedActionWorkItem = nil
-        resetHeldAction()
+        testActionWorkItem?.cancel()
+        testActionWorkItem = nil
+        endHeldAction()
         suppressedNativeKeys.removeAll()
         suppressedSystemKeys.removeAll()
     }
@@ -789,17 +808,10 @@ final class KeyBridge: NSObject {
 
     private func stopHIDMonitoring() {
         closeHIDManager()
-        for deviceID in hidDevices {
-            if let buttons = hidDeviceButtons[deviceID] {
-                for button in RemoteButton.allCases where buttons.contains(button) {
-                    remoteButtonUp(button)
-                }
-            }
-        }
         hidDevices.removeAll()
         hidDescriptors.removeAll()
         hidDeviceButtons.removeAll()
-        activeRemoteButtons.removeAll()
+        refreshActiveRemoteButtons()
         resetAllActions()
         onStateChange?()
     }
@@ -821,11 +833,7 @@ final class KeyBridge: NSObject {
     fileprivate func hidDeviceRemoved(_ device: IOHIDDevice) {
         let deviceID = ObjectIdentifier(device)
         guard hidDevices.remove(deviceID) != nil else { return }
-        if let buttons = hidDeviceButtons.removeValue(forKey: deviceID) {
-            for button in RemoteButton.allCases where buttons.contains(button) {
-                remoteButtonUp(button)
-            }
-        }
+        hidDeviceButtons.removeValue(forKey: deviceID)
         hidDescriptors.removeValue(forKey: deviceID)
         refreshActiveRemoteButtons()
         onStateChange?()

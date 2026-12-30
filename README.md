@@ -19,7 +19,7 @@ RemoteTalk 是一个 macOS 菜单栏小工具，用于把 **Chromecast Voice Rem
 
 ## 安装
 
-1. 下载 `RemoteTalk-1.4.3.zip` 并解压。
+1. 下载 `RemoteTalk-1.4.6.zip` 并解压。
 2. 把 `RemoteTalk.app` 移动到“应用程序”。
 3. 首次打开时，如果 macOS 提示开发者无法验证，请右键点击 App，选择“打开”。
 4. 在 RemoteTalk 中分别允许：
@@ -75,7 +75,11 @@ RemoteTalk 会自动读取**微信输入法**的语音设置；如果读取失�
 
 ### 为什么语音键不能直接使用
 
-当前公开的 G9N9N HID 预设不包含独立的“语音 / 助手”按键事件。请使用返回、Home 或 OK 等可识别按键作为触发键。
+“语音 / 助手”键已通过 **BLE ATVV 语音协议**接入，不再依赖公开 HID 预设：
+
+1. 请确保在 RemoteTalk 中开启了“启用遥控器内置麦克风（ATVV over BLE）”并允许**蓝牙权限**。
+2. 等待 ATVV 连接状态显示为“就绪”，然后点击左侧示意图中的 **“语音 / 助手”** 圆圈绑定动作（如“按住快捷键 → 使用微信快捷键”）。
+3. 如果某批次固件不响应，也可以改用返回、Home 或 OK 等 HID 按键作为触发键。
 
 ### 能否使用遥控器自己的麦克风
 
@@ -101,7 +105,7 @@ RemoteTalk 不上传音频，也不访问网络。它只在本地读取微信输
 构建结果：
 
 - `RemoteTalk.app`
-- `dist/RemoteTalk-1.4.3.zip`
+- `dist/RemoteTalk-1.4.6.zip`
 
 ## 已知限制
 
