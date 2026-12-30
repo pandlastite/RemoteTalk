@@ -40,6 +40,16 @@ namespace RemoteTalk
                 cp.Caption = "RemoteTalk_RawInputWindow";
                 cp.Style = 0;
                 CreateHandle(cp);
+                if (_showMessageId != 0)
+                {
+                    try
+                    {
+                        NativeMethods.ChangeWindowMessageFilterEx(Handle, _showMessageId, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
 
             protected override void WndProc(ref Message m)
@@ -64,6 +74,7 @@ namespace RemoteTalk
         private readonly Dictionary<RemoteButton, RemoteAction> _actions;
         private readonly Dictionary<IntPtr, DeviceRecord> _devices = new Dictionary<IntPtr, DeviceRecord>();
         private readonly HashSet<RemoteButton> _virtualButtons = new HashSet<RemoteButton>();
+        private readonly HashSet<RemoteButton> _bleHidButtons = new HashSet<RemoteButton>();
         private readonly HashSet<RemoteButton> _activeButtons = new HashSet<RemoteButton>();
         private readonly Dictionary<int, long> _suppressedVkUntilTick = new Dictionary<int, long>();
         private readonly HashSet<int> _suppressedActiveVks = new HashSet<int>();
@@ -76,12 +87,17 @@ namespace RemoteTalk
 
         private bool _mappingEnabled = true;
         private bool _rawInputRegistered = false;
+        private bool _etwHidActive = false;
+        private bool _rawInputSeenButton = false;
         private bool _isCapturing = false;
         private List<int> _captureHeldModifiers = new List<int>();
         private readonly List<int> _captureChordModifiers = new List<int>();
         private int _captureLastModifier = 0;
 
         private HeldActionState _heldAction = null;
+        private readonly Dictionary<RemoteButton, int> _passthroughHeldVks = new Dictionary<RemoteButton, int>();
+        private readonly Timer _passthroughRepeatTimer;
+        private RemoteButton? _passthroughRepeatButton = null;
         private readonly Timer _releaseTimer;
         private readonly Timer _captureTimeoutTimer;
         private string _lastHidEvent = "尚未收到 G9N9N 遥控器按键事件";
@@ -104,6 +120,24 @@ namespace RemoteTalk
             {
                 _releaseTimer.Stop();
                 EndHeldAction();
+            };
+
+            _passthroughRepeatTimer = new Timer();
+            _passthroughRepeatTimer.Tick += delegate
+            {
+                int repeatVk;
+                if (_passthroughRepeatButton.HasValue && _passthroughHeldVks.TryGetValue(_passthroughRepeatButton.Value, out repeatVk))
+                {
+                    _passthroughRepeatTimer.Interval = 65;
+                    List<NativeMethods.INPUT> rep = new List<NativeMethods.INPUT>(1);
+                    rep.Add(BuildKeyboardInput(repeatVk, false));
+                    SendInputs(rep);
+                }
+                else
+                {
+                    _passthroughRepeatTimer.Stop();
+                    _passthroughRepeatButton = null;
+                }
             };
 
             _captureTimeoutTimer = new Timer();
@@ -143,6 +177,19 @@ namespace RemoteTalk
         public bool RawInputActive
         {
             get { return _rawInputRegistered; }
+        }
+
+        public bool EtwHidActive
+        {
+            get { return _etwHidActive; }
+            set
+            {
+                if (_etwHidActive != value)
+                {
+                    _etwHidActive = value;
+                    RaiseStateChanged();
+                }
+            }
         }
 
         public bool KeyboardHookActive
@@ -256,6 +303,23 @@ namespace RemoteTalk
             }
         }
 
+        public void SetBleHidButtons(HashSet<RemoteButton> buttons, string eventText)
+        {
+            _bleHidButtons.Clear();
+            if (buttons != null)
+            {
+                foreach (RemoteButton b in buttons)
+                {
+                    _bleHidButtons.Add(b);
+                }
+            }
+            if (!string.IsNullOrEmpty(eventText))
+            {
+                _lastHidEvent = eventText;
+            }
+            RefreshGlobalButtons();
+        }
+
         public bool IsButtonPressed(RemoteButton button)
         {
             return _activeButtons.Contains(button);
@@ -273,6 +337,20 @@ namespace RemoteTalk
 
         public void SetAction(RemoteButton button, RemoteAction action)
         {
+            int heldPassVk;
+            if (_passthroughHeldVks.TryGetValue(button, out heldPassVk))
+            {
+                _passthroughHeldVks.Remove(button);
+                if (_passthroughRepeatButton.HasValue && _passthroughRepeatButton.Value == button)
+                {
+                    _passthroughRepeatTimer.Stop();
+                    _passthroughRepeatButton = null;
+                }
+                List<NativeMethods.INPUT> upInputs = new List<NativeMethods.INPUT>(1);
+                upInputs.Add(BuildKeyboardInput(heldPassVk, true));
+                SendInputs(upInputs);
+            }
+
             if (_heldAction != null && _heldAction.Button.HasValue && _heldAction.Button.Value == button)
             {
                 EndHeldAction();
@@ -324,6 +402,7 @@ namespace RemoteTalk
             }
             _rawInputRegistered = false;
             _devices.Clear();
+            _bleHidButtons.Clear();
             _activeButtons.Clear();
 
             if (_messageWindow != null)
@@ -749,6 +828,7 @@ namespace RemoteTalk
                     RemoteButton btn;
                     if (ChromecastHid.MapKeyboardVKey(vkey, out btn))
                     {
+                        _rawInputSeenButton = true;
                         if (isUp)
                         {
                             rec.ActiveButtons.Remove(btn);
@@ -788,6 +868,10 @@ namespace RemoteTalk
                 _lastHidEvent = "收到未映射 HID Usage：" + string.Join(", ", unknown.ToArray());
             }
 
+            if (buttons.Count > 0)
+            {
+                _rawInputSeenButton = true;
+            }
             rec.ActiveButtons = buttons;
             RefreshGlobalButtons();
         }
@@ -805,6 +889,10 @@ namespace RemoteTalk
             foreach (RemoteButton vb in _virtualButtons)
             {
                 merged.Add(vb);
+            }
+            foreach (RemoteButton eb in _bleHidButtons)
+            {
+                merged.Add(eb);
             }
 
             List<RemoteButton> pressed = new List<RemoteButton>();
@@ -852,9 +940,29 @@ namespace RemoteTalk
             RemoteAction action = GetAction(button);
             _lastHidEvent = string.Format("按下：{0} → {1}", RemoteButtonInfo.Get(button).Title, action.Summary());
 
-            if (!_mappingEnabled || action.Kind == RemoteActionKind.Passthrough)
+            if (!_mappingEnabled)
             {
-                // Shared Raw Input mode: do not suppress and do not re-inject for passthrough.
+                return;
+            }
+            if (action.Kind == RemoteActionKind.Passthrough)
+            {
+                if (_bleHidButtons.Contains(button) && !_rawInputSeenButton)
+                {
+                    int passVk = ChromecastHid.GetDefaultPassthroughVk(button);
+                    if (passVk != 0)
+                    {
+                        List<NativeMethods.INPUT> passInputs = new List<NativeMethods.INPUT>(1);
+                        passInputs.Add(BuildKeyboardInput(passVk, false));
+                        SendInputs(passInputs);
+                        _passthroughHeldVks[button] = passVk;
+                        if (ChromecastHid.IsRepeatablePassthroughButton(button))
+                        {
+                            _passthroughRepeatButton = button;
+                            _passthroughRepeatTimer.Interval = 380;
+                            _passthroughRepeatTimer.Start();
+                        }
+                    }
+                }
                 return;
             }
 
@@ -903,6 +1011,20 @@ namespace RemoteTalk
                 {
                     _suppressedVkUntilTick[vk] = now + graceMs;
                 }
+            }
+
+            int heldPassVk;
+            if (_passthroughHeldVks.TryGetValue(button, out heldPassVk))
+            {
+                _passthroughHeldVks.Remove(button);
+                if (_passthroughRepeatButton.HasValue && _passthroughRepeatButton.Value == button)
+                {
+                    _passthroughRepeatTimer.Stop();
+                    _passthroughRepeatButton = null;
+                }
+                List<NativeMethods.INPUT> upInputs = new List<NativeMethods.INPUT>(1);
+                upInputs.Add(BuildKeyboardInput(heldPassVk, true));
+                SendInputs(upInputs);
             }
 
             if (_heldAction != null && _heldAction.Button.HasValue && _heldAction.Button.Value == button)
@@ -1104,8 +1226,25 @@ namespace RemoteTalk
         {
             _releaseTimer.Stop();
             EndHeldAction();
+            ReleaseAllPassthroughKeys();
             _suppressedActiveVks.Clear();
             _suppressedVkUntilTick.Clear();
+        }
+
+        private void ReleaseAllPassthroughKeys()
+        {
+            _passthroughRepeatTimer.Stop();
+            _passthroughRepeatButton = null;
+            if (_passthroughHeldVks.Count > 0)
+            {
+                List<NativeMethods.INPUT> ups = new List<NativeMethods.INPUT>();
+                foreach (int vk in _passthroughHeldVks.Values)
+                {
+                    ups.Add(BuildKeyboardInput(vk, true));
+                }
+                _passthroughHeldVks.Clear();
+                SendInputs(ups);
+            }
         }
 
         private static bool IsKeyPhysicallyDown(int vk)
@@ -1184,6 +1323,7 @@ namespace RemoteTalk
         public void Dispose()
         {
             Stop();
+            _passthroughRepeatTimer.Dispose();
             _releaseTimer.Dispose();
             _captureTimeoutTimer.Dispose();
         }

@@ -56,6 +56,7 @@ namespace RemoteTalk
 
         public event Action OnStateChanged;
         public event Action<bool> OnVoiceStreamStateChanged;
+        public event Action<BluetoothLEDevice, ushort[]> OnBleConnected;
 
         public AtvvVoiceEngine(string outputDeviceName, float gain, bool enabled)
         {
@@ -431,6 +432,54 @@ namespace RemoteTalk
             bool capsOk = WriteTxSync(tx, AtvvProtocol.BuildGetCapsCommand());
             Log(string.Format("已连接 {0}，发送 GET_CAPS={1}", _remoteName, capsOk));
             SetStatus("已连接 " + _remoteName + "，等待 ATVV 握手应答…");
+
+            Action<BluetoothLEDevice, ushort[]> bleHandler = OnBleConnected;
+            if (bleHandler != null && bleDev != null)
+            {
+                ushort[] ignored = new ushort[]
+                {
+                    rx.AttributeHandle,
+                    (ushort)(rx.AttributeHandle + 1),
+                    ctl.AttributeHandle,
+                    (ushort)(ctl.AttributeHandle + 1),
+                    0x3C,
+                    0x3F
+                };
+                bleHandler(bleDev, ignored);
+            }
+        }
+
+        public void SendUuidProbeAsync(Guid marker)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                BluetoothLEDevice dev;
+                lock (_stateLock)
+                {
+                    dev = _bleDevice;
+                }
+                if (dev == null)
+                {
+                    return;
+                }
+                try
+                {
+                    GattDeviceServicesResult res = Await<GattDeviceServicesResult>(
+                        dev.GetGattServicesForUuidAsync(marker, BluetoothCacheMode.Uncached));
+                    if (res != null && res.Services != null)
+                    {
+                        for (int i = 0; i < res.Services.Count; i++)
+                        {
+                            try { res.Services[i].Dispose(); } catch { }
+                        }
+                    }
+                    Log("BthPort ETW 探测请求已发送：" + marker.ToString("N"));
+                }
+                catch (Exception ex)
+                {
+                    Log("BthPort ETW 探测请求失败：" + ex.Message);
+                }
+            });
         }
 
         private void OnBleConnectionStatusChanged(BluetoothLEDevice sender, object args)
@@ -580,9 +629,12 @@ namespace RemoteTalk
             }
             else if (op == 0x00) // AUDIO_STOP
             {
-                string reason = d.Length >= 2 ? string.Format("0x{0:X2}", d[1]) : "?";
-                Log("收到 AUDIO_STOP (0x00)，原因=" + reason);
-                StopStreaming("已结束收音");
+                if (IsStreaming)
+                {
+                    string reason = d.Length >= 2 ? string.Format("0x{0:X2}", d[1]) : "?";
+                    Log("收到 AUDIO_STOP (0x00)，原因=" + reason);
+                    StopStreaming("已结束收音");
+                }
             }
             else if (op == 0x0C) // Command error
             {
@@ -811,7 +863,7 @@ namespace RemoteTalk
             }
         }
 
-        private void Log(string message)
+        public void Log(string message)
         {
             string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}", DateTime.Now, message);
             lock (_logLock)

@@ -46,6 +46,7 @@ namespace RemoteTalk
         public const int HIDP_STATUS_SUCCESS = 0x00110000;
         public const int HIDP_STATUS_BUFFER_TOO_SMALL = unchecked((int)0xC0110005);
 
+        public const uint MSGFLT_ALLOW = 1;
         public const long INJECTED_EVENT_MARKER = 0x52544C4B; // "RTLK"
 
         public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
@@ -288,6 +289,14 @@ namespace RemoteTalk
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ChangeWindowMessageFilterEx(
+            IntPtr hWnd,
+            uint msg,
+            uint action,
+            IntPtr pChangeFilterStruct);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
 
@@ -343,10 +352,19 @@ namespace RemoteTalk
 
         public static bool RestartAsAdmin(string exePath)
         {
+            return RestartAsAdmin(exePath, "");
+        }
+
+        public static bool RestartAsAdmin(string exePath, string arguments)
+        {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = exePath;
+                if (!string.IsNullOrEmpty(arguments))
+                {
+                    psi.Arguments = arguments;
+                }
                 psi.Verb = "runas";
                 psi.UseShellExecute = true;
                 Process.Start(psi);

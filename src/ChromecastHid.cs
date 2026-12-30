@@ -155,6 +155,40 @@ namespace RemoteTalk
             }
         }
 
+        public static int GetDefaultPassthroughVk(RemoteButton button)
+        {
+            switch (button)
+            {
+                case RemoteButton.Up: return 0x26;         // VK_UP
+                case RemoteButton.Down: return 0x28;       // VK_DOWN
+                case RemoteButton.Left: return 0x25;       // VK_LEFT
+                case RemoteButton.Right: return 0x27;      // VK_RIGHT
+                case RemoteButton.Ok: return 0x0D;         // VK_RETURN
+                case RemoteButton.Back: return 0x1B;       // VK_ESCAPE
+                case RemoteButton.Home: return 0x24;       // VK_HOME
+                case RemoteButton.VolumeUp: return 0xAF;   // VK_VOLUME_UP
+                case RemoteButton.VolumeDown: return 0xAE; // VK_VOLUME_DOWN
+                case RemoteButton.Mute: return 0xAD;       // VK_VOLUME_MUTE
+                default: return 0;
+            }
+        }
+
+        public static bool IsRepeatablePassthroughButton(RemoteButton button)
+        {
+            switch (button)
+            {
+                case RemoteButton.Up:
+                case RemoteButton.Down:
+                case RemoteButton.Left:
+                case RemoteButton.Right:
+                case RemoteButton.VolumeUp:
+                case RemoteButton.VolumeDown:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         public static bool IsExtendedVk(int vk)
         {
             switch (vk)

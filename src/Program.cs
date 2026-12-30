@@ -22,6 +22,7 @@ namespace RemoteTalk
 
             bool startMinimized = false;
             bool runSelfTest = false;
+            bool allowAutoElevate = true;
 
             if (args != null)
             {
@@ -36,6 +37,10 @@ namespace RemoteTalk
                     {
                         startMinimized = true;
                     }
+                    else if (string.Equals(a, "--no-elevate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        allowAutoElevate = false;
+                    }
                 }
             }
 
@@ -45,6 +50,27 @@ namespace RemoteTalk
             }
 
             uint showMsgId = NativeMethods.RegisterWindowMessage(ShowMsgName);
+
+            Mutex existing;
+            if (Mutex.TryOpenExisting(MutexName, out existing))
+            {
+                existing.Dispose();
+                if (showMsgId != 0)
+                {
+                    NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMsgId, IntPtr.Zero, IntPtr.Zero);
+                }
+                return 0;
+            }
+
+            if (!NativeMethods.IsRunAsAdmin() && allowAutoElevate)
+            {
+                string relaunchArgs = (startMinimized ? "--minimized " : "") + "--no-elevate";
+                if (NativeMethods.RestartAsAdmin(Application.ExecutablePath, relaunchArgs))
+                {
+                    return 0;
+                }
+            }
+
             bool createdNew;
             using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
             {
@@ -68,8 +94,43 @@ namespace RemoteTalk
             AppConfig config = ConfigStore.Load();
             KeyBridge bridge = new KeyBridge(config, showMsgId);
             AtvvVoiceEngine voiceEngine = new AtvvVoiceEngine(config.AudioOutputDeviceName, config.VoiceGain, config.VoiceMicEnabled);
+            BthPortEtwCapture etwCapture = new BthPortEtwCapture(voiceEngine.Log);
             AudioMuteGuard muteGuard = new AudioMuteGuard(config.KeepMusicUnmuted);
             SettingsForm settingsForm = new SettingsForm(bridge, voiceEngine, muteGuard, exePath);
+
+            etwCapture.OnButtonsUpdated += delegate(HashSet<RemoteButton> buttons, ushort attrHandle, byte[] rawValue)
+            {
+                string label;
+                if (buttons == null || buttons.Count == 0)
+                {
+                    label = string.Format("BthPort ETW：松开 (attr=0x{0:X4})", attrHandle);
+                }
+                else
+                {
+                    List<string> names = new List<string>();
+                    foreach (RemoteButton b in buttons)
+                    {
+                        names.Add(RemoteButtonInfo.Get(b).Title);
+                    }
+                    label = string.Format("BthPort ETW：{0} (attr=0x{1:X4})", string.Join(" + ", names.ToArray()), attrHandle);
+                }
+                if (settingsForm.IsHandleCreated && !settingsForm.IsDisposed)
+                {
+                    HashSet<RemoteButton> copy = new HashSet<RemoteButton>(buttons ?? new HashSet<RemoteButton>());
+                    settingsForm.BeginInvoke(new Action(delegate
+                    {
+                        bridge.SetBleHidButtons(copy, label);
+                    }));
+                }
+            };
+
+            voiceEngine.OnBleConnected += delegate(Windows.Devices.Bluetooth.BluetoothLEDevice bleDev, ushort[] ignoredHandles)
+            {
+                etwCapture.SetIgnoredAttrHandles(ignoredHandles);
+                Guid marker = Guid.NewGuid();
+                etwCapture.BeginProbe(marker);
+                voiceEngine.SendUuidProbeAsync(marker);
+            };
 
             voiceEngine.OnVoiceStreamStateChanged += delegate(bool streaming)
             {
@@ -167,6 +228,7 @@ namespace RemoteTalk
             };
 
             bridge.Start();
+            bridge.EtwHidActive = etwCapture.Start();
             voiceEngine.Start();
 
             if (!startMinimized)
@@ -185,6 +247,7 @@ namespace RemoteTalk
             trayIcon.Visible = false;
             trayIcon.Dispose();
             muteGuard.Dispose();
+            etwCapture.Dispose();
             voiceEngine.Dispose();
             bridge.Dispose();
             if (trayIconImg != null)
@@ -355,6 +418,81 @@ namespace RemoteTalk
                 && pbCfg.ToggleShortcut != null
                 && pbCfg.ToggleShortcut.DisplayName() == "左 Ctrl + 左 Win + 左 Shift";
             check("WeTypeSharedData.pb parser", pbOk, pbCfg != null ? pbCfg.Message : "null");
+
+            // 11. BthPort ETW structs & ATT parser
+            int wnodeSize = Marshal.SizeOf(typeof(BthPortEtwCapture.WNODE_HEADER));
+            int propsSize = Marshal.SizeOf(typeof(BthPortEtwCapture.EVENT_TRACE_PROPERTIES));
+            int evHdrSize = Marshal.SizeOf(typeof(BthPortEtwCapture.EVENT_HEADER));
+            int logFileSize = Marshal.SizeOf(typeof(BthPortEtwCapture.EVENT_TRACE_LOGFILEW));
+            int propDescSize = Marshal.SizeOf(typeof(BthPortEtwCapture.PROPERTY_DATA_DESCRIPTOR));
+            int cbOffset = Marshal.OffsetOf(typeof(BthPortEtwCapture.EVENT_TRACE_LOGFILEW), "EventRecordCallback").ToInt32();
+            check("ETW WNODE_HEADER size == 48", wnodeSize == 48, "actual=" + wnodeSize);
+            check("ETW EVENT_TRACE_PROPERTIES size == 120", propsSize == 120, "actual=" + propsSize);
+            check("ETW EVENT_HEADER size == 80", evHdrSize == 80, "actual=" + evHdrSize);
+            check("ETW EVENT_TRACE_LOGFILEW size == 448", logFileSize == 448, "actual=" + logFileSize);
+            check("ETW PROPERTY_DATA_DESCRIPTOR size == 16", propDescSize == 16, "actual=" + propDescSize);
+            check("ETW EventRecordCallback offset == 424", cbOffset == 424, "actual=" + cbOffset);
+
+            BthPortAttParser parser = new BthPortAttParser();
+            Guid probeId = new Guid("11223344-5566-7788-99aa-bbccddeeff00");
+            parser.SetProbeMarker(probeId);
+            parser.SetIgnoredAttrHandles(new ushort[] { 0x003C, 0x003F });
+            List<HashSet<RemoteButton>> parserEvents = new List<HashSet<RemoteButton>>();
+            int truncCount = 0;
+            parser.OnButtonsUpdated += delegate(HashSet<RemoteButton> btns, ushort attr, byte[] raw) { parserEvents.Add(btns); };
+            parser.OnTruncatedNotification += delegate(ushort attr, int dec, int act) { truncCount++; };
+
+            byte[] probeReq = BthPortAttParser.BuildProbeRequest(probeId);
+            // TX ACL handle 0x0041, boundary=0 (0x0041), L2CAP len=23, CID=4
+            byte[] txPkt = new byte[4 + 4 + probeReq.Length];
+            txPkt[0] = 0x41; txPkt[1] = 0x00;
+            int txAclLen = 4 + probeReq.Length;
+            txPkt[2] = (byte)(txAclLen & 0xFF); txPkt[3] = (byte)((txAclLen >> 8) & 0xFF);
+            txPkt[4] = (byte)(probeReq.Length & 0xFF); txPkt[5] = (byte)((probeReq.Length >> 8) & 0xFF);
+            txPkt[6] = 0x04; txPkt[7] = 0x00;
+            Buffer.BlockCopy(probeReq, 0, txPkt, 8, probeReq.Length);
+            parser.FeedPacket(4, txPkt);
+            check("ATT probe TX locks ACL handle 0x0041", parser.TargetAclHandle == 0x0041, "actual=0x" + parser.TargetAclHandle.ToString("X4"));
+
+            // 8-byte Mute press & release on attr 0x0029
+            byte[] mute8 = new byte[] { 0x41, 0x20, 0x0F, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x1B, 0x29, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            byte[] rel8  = new byte[] { 0x41, 0x20, 0x0F, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x1B, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            parser.FeedPacket(3, mute8);
+            parser.FeedPacket(3, rel8);
+            check("ATT 8-byte Mute press & release", parserEvents.Count == 2 && parserEvents[0].Contains(RemoteButton.Mute) && parserEvents[1].Count == 0, "events=" + parserEvents.Count);
+
+            // Ignored ATVV handle 0x003C should not emit
+            byte[] atvvIgnored = new byte[] { 0x41, 0x20, 0x0F, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x1B, 0x3C, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            parser.FeedPacket(3, atvvIgnored);
+            check("ATT ignores ATVV handle 0x003C", parserEvents.Count == 2, "events=" + parserEvents.Count);
+
+            // 2-byte Consumer usage Mute (0x00E2)
+            byte[] mute2 = new byte[] { 0x41, 0x20, 0x09, 0x00, 0x05, 0x00, 0x04, 0x00, 0x1B, 0x29, 0x00, 0xE2, 0x00 };
+            byte[] rel2  = new byte[] { 0x41, 0x20, 0x09, 0x00, 0x05, 0x00, 0x04, 0x00, 0x1B, 0x29, 0x00, 0x00, 0x00 };
+            parser.FeedPacket(3, mute2);
+            parser.FeedPacket(3, rel2);
+            check("ATT 2-byte Consumer Mute (0x00E2)", parserEvents.Count == 4 && parserEvents[2].Contains(RemoteButton.Mute) && parserEvents[3].Count == 0, "events=" + parserEvents.Count);
+
+            // Truncated notification (declared=15, actual=7) triggers OnTruncatedNotification
+            byte[] truncPkt = new byte[] { 0x41, 0x20, 0x0F, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x1B, 0x29, 0x00 };
+            parser.FeedPacket(3, truncPkt);
+            check("ATT truncated notification detected", truncCount == 1, "truncCount=" + truncCount);
+
+            // 12. Default passthrough VK mapping for ETW-captured buttons
+            check("Passthrough VK Up/Down/Left/Right/Ok/Back/VolUp",
+                ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Up) == 0x26
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Down) == 0x28
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Left) == 0x25
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Right) == 0x27
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Ok) == 0x0D
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Back) == 0x1B
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.VolumeUp) == 0xAF
+                && ChromecastHid.GetDefaultPassthroughVk(RemoteButton.Power) == 0, "");
+            check("Repeatable passthrough flags",
+                ChromecastHid.IsRepeatablePassthroughButton(RemoteButton.Up)
+                && ChromecastHid.IsRepeatablePassthroughButton(RemoteButton.VolumeDown)
+                && !ChromecastHid.IsRepeatablePassthroughButton(RemoteButton.Ok)
+                && !ChromecastHid.IsRepeatablePassthroughButton(RemoteButton.Mute), "");
 
             string summary = string.Join(Environment.NewLine, results.ToArray());
             Console.WriteLine(summary);
