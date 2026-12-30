@@ -2,6 +2,8 @@
 
 # RemoteTalk
 
+> **双平台支持**：本分支（`main`）为 **macOS 版（`v1.4.6`）**，请前往 [Releases 下载 `RemoteTalk-1.4.6.zip`](https://github.com/pandlastite/RemoteTalk/releases/tag/v1.4.6)；**Windows 10 / 11 版（`v1.4.2-win`）**请查看 [`windows` 分支](https://github.com/pandlastite/RemoteTalk/tree/windows)（单文件绿色版直达：[`dist/RemoteTalk.exe`](https://github.com/pandlastite/RemoteTalk/blob/windows/dist/RemoteTalk.exe)）。
+
 RemoteTalk 是一个 macOS 菜单栏小工具，用于把 **Chromecast Voice Remote（G9N9N）** 的固定按键映射为键盘快捷键、媒体按键或禁用动作。
 
 当前版本新增 **ATVV over BLE（Android TV Voice）遥控器内置麦克风桥接** 与纯 C CoreAudio 虚拟麦克风驱动 **`RemoteTalk Mic`**，可以直接使用遥控器内置麦克风语音输入，不再强依赖 Mac 自带麦克风或第三方 BlackHole。
