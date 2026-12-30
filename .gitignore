@@ -1,0 +1,15 @@
+# Runtime & local config
+*.log
+*.tmp
+config.json
+selftest-result.txt
+wetype-detect.txt
+audio-sessions.txt
+
+# Archives & IDE artifacts
+*.zip
+.vs/
+bin/
+obj/
+Thumbs.db
+Desktop.ini
