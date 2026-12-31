@@ -2,9 +2,9 @@
 
 # RemoteTalk for Windows
 
-用**谷歌遥控器 / Google TV 遥控器（Chromecast Voice Remote `G9N9N`）**控制 **Windows 10 / 11** 电脑的轻量开源工具：单文件 ~507 KB、零系统注入、无内置静默更新，支持**全按键自定义映射**、**遥控器内置麦克风语音输入**、**微信输入法快捷键自动识别**以及**语音输入时保持音乐不被静音**。
+用**谷歌遥控器 / Google TV 遥控器（Chromecast Voice Remote `G9N9N`）**控制 **Windows 10 / 11** 电脑的轻量开源工具：单文件 ~508 KB、零系统注入、无内置静默更新，支持**全按键自定义映射**、**遥控器内置麦克风语音输入**、**微信输入法快捷键自动识别**以及**语音输入时保持音乐不被静音**。
 
-本分支为独立的 Windows x64 版本（`v1.4.2-win`）；macOS 版本请查看 [`main`](https://github.com/pandlastite/RemoteTalk/tree/main) 分支。
+本分支为独立的 Windows x64 版本（`v1.4.3-win`）；macOS 版本请查看 [`main`](https://github.com/pandlastite/RemoteTalk/tree/main) 分支。
 
 - **直接下载即用**：[`dist/RemoteTalk.exe`](dist/RemoteTalk.exe)（单文件绿色版，零外部运行库依赖，基于 Windows 自带 .NET Framework 4.x 编译）。
 - **无本机硬编码配置**：首次运行自动生成独立配置于 `%APPDATA%\RemoteTalk\config.json`，换到任意 Windows 电脑即可使用。
@@ -25,8 +25,8 @@
 - **微信输入法识别 & 语音防静音守卫**
   - 自动读取 Windows 版微信输入法 3.x（`%USERPROFILE%\AppData\LocalLow\Tencent\WeType\WeTypeSharedData.pb`）中的语音快捷键并自动匹配按住/单击模式，兼容多修饰键组合录入（如 `Ctrl + Win`）及一键绑定 `Win + H`。
   - 内置 WASAPI 防静音守卫：在非耳机/外放模式下按住语音输入时，自动保持原本未静音的媒体播放会话不被输入法静音（可随时开关）。
-- **自动提权 & 托盘常驻**
-  - 启动自动请求管理员权限（支持 `BthPort ETW` 及控制管理员权限窗口），允许非提权双击快捷方式直接唤醒后台运行中的设置窗口，支持关闭最小化到托盘与开机自启。
+- **自动提权 & 静默托盘自启**
+  - 启动自动请求管理员权限（支持 `BthPort ETW` 及控制管理员权限窗口）；管理员下开启“开机自启”自动创建免弹窗计划任务 `RemoteTalk_AutoStart`，开机直接最小化驻留托盘且后台即刻响应按键与语音，双击桌面图标可直接唤醒设置窗口。
 
 ## 快速上手
 

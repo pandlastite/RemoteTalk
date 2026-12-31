@@ -411,9 +411,24 @@ namespace RemoteTalk
             refreshDevBtn.Click += delegate
             {
                 _bridge.RefreshDevices();
-                _statusMessage = _bridge.HidConnected
-                    ? string.Format("已检测到 {0} 个 G9N9N HID 接口。", _bridge.ConnectedDeviceCount)
-                    : "暂未检测到 G9N9N，请先在 Windows 蓝牙设置中配对 Chromecast 遥控器。";
+                bool atvvConn = _voiceEngine != null && _voiceEngine.IsConnected;
+                bool anyConn = _bridge.HidConnected || atvvConn;
+                if (anyConn)
+                {
+                    string etwText = _bridge.EtwHidActive ? " · BthPort ETW 已就绪" : "";
+                    string atvvText = atvvConn
+                        ? (_voiceEngine.IsHandshakeReady ? "ATVV 已握手" : "ATVV 已连接")
+                        : "ATVV 未连接";
+                    _statusMessage = string.Format("已连接 G9N9N（HID {0} 个接口{1} · {2}）。", _bridge.ConnectedDeviceCount, etwText, atvvText);
+                }
+                else
+                {
+                    _statusMessage = "暂未检测到 G9N9N，请先在 Windows 蓝牙设置中配对 Chromecast 遥控器。";
+                    if (_voiceEngine != null && _bridge.VoiceMicEnabled)
+                    {
+                        _voiceEngine.Reconnect();
+                    }
+                }
                 RefreshAll();
             };
             _statusBanner.Controls.Add(refreshDevBtn);
@@ -1132,6 +1147,10 @@ namespace RemoteTalk
             {
                 bool atvvConnected = _voiceEngine != null && _voiceEngine.IsConnected;
                 bool anyConnected = _bridge.HidConnected || atvvConnected;
+                if (anyConnected && _statusMessage.StartsWith("暂未检测到 G9N9N", StringComparison.Ordinal))
+                {
+                    _statusMessage = "";
+                }
 
                 // Banner state
                 bool allGood = _bridge.IsRunning && _bridge.MappingEnabled && anyConnected;
@@ -1183,10 +1202,11 @@ namespace RemoteTalk
                 }
                 else
                 {
+                    string etwPart = _bridge.EtwHidActive ? " · BthPort ETW 已就绪" : "";
                     string atvvPart = atvvConnected
                         ? (_voiceEngine.IsHandshakeReady ? "ATVV 已握手" : "ATVV 已连接")
                         : "ATVV 未连接";
-                    _statusDetailLabel.Text = string.Format("G9N9N · HID {0} 个接口 · {1} · {2} 个按钮已配置", _bridge.ConnectedDeviceCount, atvvPart, _bridge.ConfiguredMappingCount);
+                    _statusDetailLabel.Text = string.Format("G9N9N · HID {0} 个接口{1} · {2} · {3} 个按钮已配置", _bridge.ConnectedDeviceCount, etwPart, atvvPart, _bridge.ConfiguredMappingCount);
                 }
                 _lastHidLabel.Text = "最近信号：" + _bridge.LastHidEvent;
 
@@ -1319,7 +1339,9 @@ namespace RemoteTalk
 
                 bool isAdmin = NativeMethods.IsRunAsAdmin();
                 _adminStatusLabel.Text = isAdmin
-                    ? "✓ 当前为管理员权限，可向所有管理员窗口发送快捷键与屏蔽默认按键。"
+                    ? (_bridge.EtwHidActive
+                        ? "✓ 当前为管理员权限（BthPort ETW 已就绪），可向所有管理员窗口发送快捷键。"
+                        : "✓ 当前为管理员权限，可向所有管理员窗口发送快捷键与屏蔽默认按键。")
                     : "普通权限运行：如需控制管理员权限窗口，可点击右侧“以管理员身份重启”。";
                 _elevateBtn.Enabled = !isAdmin;
                 _elevateBtn.Text = isAdmin ? "已是管理员权限" : "以管理员身份重启";

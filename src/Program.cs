@@ -55,7 +55,7 @@ namespace RemoteTalk
             if (Mutex.TryOpenExisting(MutexName, out existing))
             {
                 existing.Dispose();
-                if (showMsgId != 0)
+                if (!startMinimized && showMsgId != 0)
                 {
                     NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMsgId, IntPtr.Zero, IntPtr.Zero);
                 }
@@ -76,7 +76,7 @@ namespace RemoteTalk
             {
                 if (!createdNew)
                 {
-                    if (showMsgId != 0)
+                    if (!startMinimized && showMsgId != 0)
                     {
                         NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMsgId, IntPtr.Zero, IntPtr.Zero);
                     }
@@ -97,6 +97,9 @@ namespace RemoteTalk
             BthPortEtwCapture etwCapture = new BthPortEtwCapture(voiceEngine.Log);
             AudioMuteGuard muteGuard = new AudioMuteGuard(config.KeepMusicUnmuted);
             SettingsForm settingsForm = new SettingsForm(bridge, voiceEngine, muteGuard, exePath);
+            // Force HWND creation without showing the window so BeginInvoke works in tray-only mode.
+            IntPtr hiddenHandle = settingsForm.Handle;
+            if (hiddenHandle == IntPtr.Zero) { }
 
             etwCapture.OnButtonsUpdated += delegate(HashSet<RemoteButton> buttons, ushort attrHandle, byte[] rawValue)
             {
@@ -213,7 +216,7 @@ namespace RemoteTalk
                         settingsForm.BeginInvoke(new Action(delegate { enableItem.Checked = bridge.MappingEnabled; }));
                     }
                 }
-                bool connected = bridge.HidConnected || voiceEngine.IsConnected;
+                bool connected = bridge.HidConnected || voiceEngine.IsConnected || bridge.EtwHidActive;
                 string statusText = connected
                     ? (bridge.MappingEnabled ? "已连接 · 映射与语音就绪" : "已连接 · 映射已暂停")
                     : "未连接 G9N9N";

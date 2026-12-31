@@ -378,9 +378,45 @@ namespace RemoteTalk
 
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "RemoteTalk";
+        private const string AutoStartTaskName = "RemoteTalk_AutoStart";
+
+        private static int RunSchtasks(string arguments)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "schtasks.exe";
+                psi.Arguments = arguments;
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null)
+                    {
+                        return -1;
+                    }
+                    if (!p.WaitForExit(5000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return -1;
+                    }
+                    return p.ExitCode;
+                }
+            }
+            catch
+            {
+                return -1;
+            }
+        }
 
         public static bool IsAutoStartEnabled()
         {
+            if (RunSchtasks("/Query /TN \"" + AutoStartTaskName + "\"") == 0)
+            {
+                return true;
+            }
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunRegPath, false))
@@ -403,19 +439,41 @@ namespace RemoteTalk
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunRegPath))
+                if (enable)
                 {
-                    if (key == null)
+                    if (IsRunAsAdmin())
                     {
-                        return false;
+                        string tr = "\\\"" + exePath + "\\\" --minimized";
+                        string args = "/Create /TN \"" + AutoStartTaskName + "\" /TR \"" + tr + "\" /SC ONLOGON /RL HIGHEST /IT /F";
+                        if (RunSchtasks(args) == 0)
+                        {
+                            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunRegPath))
+                            {
+                                if (key != null && key.GetValue(RunValueName) != null)
+                                {
+                                    key.DeleteValue(RunValueName, false);
+                                }
+                            }
+                            return true;
+                        }
                     }
-                    if (enable)
+
+                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunRegPath))
                     {
+                        if (key == null)
+                        {
+                            return false;
+                        }
                         key.SetValue(RunValueName, "\"" + exePath + "\" --minimized");
                     }
-                    else
+                    return true;
+                }
+                else
+                {
+                    RunSchtasks("/Delete /TN \"" + AutoStartTaskName + "\" /F");
+                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunRegPath))
                     {
-                        if (key.GetValue(RunValueName) != null)
+                        if (key != null && key.GetValue(RunValueName) != null)
                         {
                             key.DeleteValue(RunValueName, false);
                         }
